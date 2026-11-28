@@ -86,6 +86,19 @@ impl ScriptEngine {
         workbook: &mut Workbook,
         datasets: &mut crate::calc_df_api::DatasetStore,
     ) -> Result<(Vec<(usize, u32, u32)>, JsonValue), String> {
+        self.run_calc_ds_media(script, workbook, datasets, None)
+    }
+
+    /// 与 run_calc_ds 相同,另外绑定工作区媒体来源(v355):
+    /// 脚本里 df_load_file / df_load_csv 遇到 /inputs/ /exports/ /media/ 虚拟路径时经它读取。
+    /// media_source 为 None 时按真实路径处理,行为与旧版一致。
+    pub fn run_calc_ds_media(
+        &self,
+        script: &str,
+        workbook: &mut Workbook,
+        datasets: &mut crate::calc_df_api::DatasetStore,
+        media_source: Option<&dyn crate::media_context::MediaAssetSource>,
+    ) -> Result<(Vec<(usize, u32, u32)>, JsonValue), String> {
         let mut scope = Scope::new();
         let mut err: Option<String> = None;
         let mut ret_val = JsonValue::Null;
@@ -98,11 +111,14 @@ impl ScriptEngine {
         // 长期方案（B：合并两个 WORKBOOK_PTR 为一个）记入技术债，暂不在本次处理。
         crate::calc_df_api::bind_workbook_df(workbook);
         crate::calc_df_api::bind_datasets(datasets);
-        let dirty = crate::calc_api::with_workbook(workbook, || {
-            match self.engine.eval_with_scope::<rhai::Dynamic>(&mut scope, script) {
-                Ok(v) => ret_val = dynamic_to_json(v),
-                Err(e) => err = Some(format!("Rhai error: {e}")),
-            }
+        let mut dirty: Vec<(usize, u32, u32)> = Vec::new();
+        crate::media_context::with_media_source(media_source, || {
+            dirty = crate::calc_api::with_workbook(workbook, || {
+                match self.engine.eval_with_scope::<rhai::Dynamic>(&mut scope, script) {
+                    Ok(v) => ret_val = dynamic_to_json(v),
+                    Err(e) => err = Some(format!("Rhai error: {e}")),
+                }
+            });
         });
         crate::calc_df_api::unbind_workbook_df();
         crate::calc_df_api::unbind_datasets();
@@ -1669,6 +1685,152 @@ mod production_entry_row_col_ops_check {
             "delete_column 撤销insert_column后列0内容应回到列0"
         );
     }
+
+    /// clear_range 记录实际清空格的紧致包围盒;空区间/已清空区间不记录(空删不标脏)。
+    #[test]
+    fn clear_range_records_tight_bbox_and_skips_empty() {
+        let engine = ScriptEngine::new();
+        let mut wb = empty_wb();
+        for r in 0..4 {
+            for c in 0..3 {
+                let sc = format!(r#"set_cell(0, {}, {}, "v{}{}")"#, r, c, r, c);
+                engine.run_calc(&sc, &mut wb).unwrap();
+            }
+        }
+        let r = engine.run_calc("clear_range(0, 0, 0, 100, 100)", &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok"));
+        assert_eq!(crate::calc_api::take_cleared_ranges(), vec![(0usize, 0u32, 0u32, 3u32, 2u32)]);
+        let r = engine.run_calc("clear_range(0, 50, 50, 60, 60)", &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok"));
+        assert!(crate::calc_api::take_cleared_ranges().is_empty(), "空区域不应记录");
+        engine.run_calc("clear_range(0, 0, 0, 100, 100)", &mut wb).unwrap();
+        assert!(crate::calc_api::take_cleared_ranges().is_empty(), "已清空的区域再清不应记录");
+    }
+
+    /// find_cells:通配符/大小写/整格,行优先返回命中;空模式报错。
+    #[test]
+    fn find_cells_wildcards_and_options() {
+        let engine = ScriptEngine::new();
+        let mut wb = empty_wb();
+        for (r, t) in ["Apple pie", "apple", "banana", "a*b"].iter().enumerate() {
+            let sc = format!(r#"set_cell_text(0, {}, 0, "{}")"#, r, t);
+            engine.run_calc(&sc, &mut wb).unwrap();
+        }
+        let mut q = |pat: &str, mc: bool, wc: bool| -> Vec<(u64, u64)> {
+            let sc = format!(r#"find_cells(0, 0, 0, 100, 100, "{}", {}, {})"#, pat, mc, wc);
+            let r = engine.run_calc(&sc, &mut wb).unwrap();
+            let v: serde_json::Value = if r.1.is_string() {
+                serde_json::from_str(r.1.as_str().unwrap()).unwrap()
+            } else { r.1.clone() };
+            v["cells"].as_array().unwrap().iter()
+                .map(|p| (p[0].as_u64().unwrap(), p[1].as_u64().unwrap())).collect()
+        };
+        assert_eq!(q("apple", false, false), vec![(0, 0), (1, 0)]);
+        assert_eq!(q("apple", true, false), vec![(1, 0)]);
+        assert_eq!(q("apple", false, true), vec![(1, 0)]);
+        assert_eq!(q("a*e", false, false), vec![(0, 0), (1, 0)]);
+        assert_eq!(q("?anana", false, true), vec![(2, 0)]);
+        assert_eq!(q("a~*b", false, true), vec![(3, 0)]);
+        let r = engine.run_calc(r#"find_cells(0, 0, 0, 100, 100, "", false, false)"#, &mut wb).unwrap();
+        assert!(r.1.as_str().unwrap().starts_with("err:"));
+    }
+
+    /// replace_cells:只改文本格,记录紧致包围盒;0 命中不记录;整格替换。
+    #[test]
+    fn replace_cells_text_only_and_bbox() {
+        let engine = ScriptEngine::new();
+        let mut wb = empty_wb();
+        for (r, t) in ["foo bar foo", "Foo", "zzz"].iter().enumerate() {
+            let sc = format!(r#"set_cell_text(0, {}, 0, "{}")"#, r, t);
+            engine.run_calc(&sc, &mut wb).unwrap();
+        }
+        let r = engine.run_calc(r#"replace_cells(0, 0, 0, 10, 10, "foo", "X", false, false)"#, &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok:2"));
+        assert_eq!(crate::calc_api::take_cleared_ranges(), vec![(0usize, 0u32, 0u32, 1u32, 0u32)]);
+        assert_eq!(engine.run_calc("get_cell(0, 0, 0)", &mut wb).unwrap().1.as_str(), Some("X bar X"));
+        assert_eq!(engine.run_calc("get_cell(0, 1, 0)", &mut wb).unwrap().1.as_str(), Some("X"));
+        let r = engine.run_calc(r#"replace_cells(0, 0, 0, 10, 10, "qqq", "Y", false, false)"#, &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok:0"));
+        assert!(crate::calc_api::take_cleared_ranges().is_empty(), "0 命中不应记录");
+        let r = engine.run_calc(r#"replace_cells(0, 0, 0, 10, 10, "zzz", "y", false, true)"#, &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok:1"));
+        assert_eq!(engine.run_calc("get_cell(0, 2, 0)", &mut wb).unwrap().1.as_str(), Some("y"));
+    }
+
+    /// clear_range:只清区间内已有数据,范围外不变,非法参数返回 err:。
+    #[test]
+    fn clear_range_clears_only_inside() {
+        let engine = ScriptEngine::new();
+        let mut wb = empty_wb();
+        for r in 0..4 {
+            for c in 0..3 {
+                let sc = format!(r#"set_cell(0, {}, {}, "v{}{}")"#, r, c, r, c);
+                engine.run_calc(&sc, &mut wb).unwrap();
+            }
+        }
+        let r = engine.run_calc("clear_range(0, 1, 1, 2, 2)", &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok"));
+        for (row, col, expect) in [(1, 1, None), (1, 2, None), (2, 1, None), (2, 2, None),
+                                   (0, 0, Some("v00")), (1, 0, Some("v10")), (3, 2, Some("v32")), (0, 2, Some("v02"))] {
+            let q = format!("get_cell({}, {}, {})", 0, row, col);
+            let got = engine.run_calc(&q, &mut wb).unwrap().1;
+            match expect {
+                Some(e) => assert_eq!(got.as_str(), Some(e), "({},{}) 应保留", row, col),
+                None => assert!(got.as_str().map_or(true, |x| x.is_empty()), "({},{}) 应已清空,实际 {:?}", row, col, got),
+            }
+        }
+        for bad in ["clear_range(0, 2, 0, 1, 0)", "clear_range(0, -1, 0, 1, 0)", "clear_range(9, 0, 0, 1, 1)"] {
+            let r = engine.run_calc(bad, &mut wb).unwrap();
+            assert!(r.1.as_str().map_or(false, |x| x.starts_with("err:")), "{} 应返回 err:,实际 {:?}", bad, r.1);
+        }
+    }
+
+    /// delete_rows(sheet,row,count) 与连续 count 次 delete_row 结果一致,并校验非法参数。
+    #[test]
+    fn delete_rows_matches_repeated_delete_row() {
+        let engine = ScriptEngine::new();
+        let mut wa = empty_wb();
+        let mut wb2 = empty_wb();
+        for i in 0..5 {
+            let sc = format!(r#"set_cell(0, {}, 0, "r{}")"#, i, i);
+            engine.run_calc(&sc, &mut wa).unwrap();
+            engine.run_calc(&sc, &mut wb2).unwrap();
+        }
+        let r = engine.run_calc("delete_rows(0, 1, 2)", &mut wa).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok"));
+        engine.run_calc("delete_row(0, 1)", &mut wb2).unwrap();
+        engine.run_calc("delete_row(0, 1)", &mut wb2).unwrap();
+        let expect = ["r0", "r3", "r4"];
+        for (i, e) in expect.iter().enumerate() {
+            let q = format!("get_cell(0, {}, 0)", i);
+            assert_eq!(engine.run_calc(&q, &mut wa).unwrap().1.as_str(), Some(*e), "delete_rows 第{}行", i);
+            assert_eq!(engine.run_calc(&q, &mut wb2).unwrap().1.as_str(), Some(*e), "连续 delete_row 第{}行", i);
+        }
+        for bad in ["delete_rows(0, 1, 0)", "delete_rows(0, 1048575, 2)", "delete_rows(0, -1, 1)", "delete_rows(9, 0, 1)"] {
+            let r = engine.run_calc(bad, &mut wa).unwrap();
+            assert!(r.1.as_str().map_or(false, |x| x.starts_with("err:")), "{} 应返回 err:,实际 {:?}", bad, r.1);
+        }
+    }
+
+    /// delete_columns 一次删多列:数据左移,公式引用只改写一次且正确。
+    #[test]
+    fn delete_columns_shifts_data_and_formula() {
+        let engine = ScriptEngine::new();
+        let mut wb = empty_wb();
+        engine.run_calc(r#"set_cell(0, 0, 0, "a")"#, &mut wb).unwrap();
+        engine.run_calc(r#"set_cell(0, 0, 1, "b")"#, &mut wb).unwrap();
+        engine.run_calc(r#"set_cell(0, 0, 2, "c")"#, &mut wb).unwrap();
+        engine.run_calc(r#"set_formula(0, 0, 3, "C1")"#, &mut wb).unwrap();
+        let r = engine.run_calc("delete_columns(0, 0, 2)", &mut wb).unwrap();
+        assert_eq!(r.1.as_str(), Some("ok"));
+        assert_eq!(engine.run_calc("get_cell(0, 0, 0)", &mut wb).unwrap().1.as_str(), Some("c"), "原 C 列应左移到 A 列");
+        let f = engine.run_calc("get_cell_formula(0, 0, 1)", &mut wb).unwrap();
+        assert_eq!(f.1.as_str().map(|x| x.trim_start_matches('=')), Some("A1"), "公式 C1 应改写为 A1");
+        for bad in ["delete_columns(0, 0, 0)", "delete_columns(0, 16383, 2)", "delete_columns(0, -1, 1)", "delete_columns(9, 0, 1)"] {
+            let r = engine.run_calc(bad, &mut wb).unwrap();
+            assert!(r.1.as_str().map_or(false, |x| x.starts_with("err:")), "{} 应返回 err:,实际 {:?}", bad, r.1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2093,6 +2255,8 @@ mod production_entry_inspect_workbook_check {
         assert_eq!(sh["empty"], false);
         assert_eq!(sh["max_row"], 2);
         assert_eq!(sh["max_col"], 1);
+        assert_eq!(sh["row_count"], 3);
+        assert_eq!(sh["col_count"], 2);
         assert_eq!(sh["top_rows"][0][0], "姓名");
         assert_eq!(sh["top_rows"][0][1], "部门");
         assert_eq!(sh["top_rows"][2][1], "研发");
@@ -2107,6 +2271,7 @@ mod production_entry_inspect_workbook_check {
         }
         let (_, r) = engine.run_calc("inspect_workbook()", &mut wb).unwrap();
         assert_eq!(parse(r.as_str().unwrap())["sheets"][0]["max_row"], 50);
+        assert_eq!(parse(r.as_str().unwrap())["sheets"][0]["row_count"], 51);
         engine.run_calc("clear_cell(0,50,0)", &mut wb).unwrap();
         let (_, r) = engine.run_calc("inspect_workbook()", &mut wb).unwrap();
         assert_eq!(parse(r.as_str().unwrap())["sheets"][0]["max_row"], 2, "清空后范围应收缩");

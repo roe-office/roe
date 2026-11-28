@@ -393,6 +393,9 @@ pub struct ChartSource {
     /// 区域首列是否为分类(股票图为日期)
     #[serde(default = "default_true")]
     pub cat_col: bool,
+    /// 透视图:透视结果表的表名。Some 时 sheet/r1/c1/r2/c2 为占位值,不参与取数。
+    #[serde(default)]
+    pub pivot: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

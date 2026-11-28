@@ -611,6 +611,9 @@ pub struct Formula {
     /// 参照OnlyOffice sdkjs borderBox.js的drawVerLine做法。
     /// 在此之前，这个字段只做记录，不产出任何视觉效果。
     pub needs_vertical_strike: bool,
+    /// display_list 烘焙时使用的字号(pt)。0.0 表示未知(docx 沿用旧行为,不缩放);
+    /// Impress 渲染时按 实际字号/base_pt 线性缩放,字号变化不必重新排版。
+    #[serde(default)] pub base_pt: f32,
 }
 
 /// 上标/下标位置

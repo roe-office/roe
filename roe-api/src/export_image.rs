@@ -153,7 +153,7 @@ fn export_impress(entry: &mut DocumentEntry, o: &ExportOptions) -> Result<Vec<Ex
     if pw == 0 || ph == 0 {
         return Err("幻灯片尺寸无效".into());
     }
-    let font_context = entry.impress_font_registry.take().unwrap_or_else(parley::FontContext::new);
+    let font_context = entry.impress_font_registry.take().unwrap_or_else(roe_writer::FontRegistry::build_font_context_with_katex);
     let mut renderer = SlideRenderer::new_with_fonts(sw, sh, font_context);
     let mut out = Vec::new();
     let mut err: Option<String> = None;

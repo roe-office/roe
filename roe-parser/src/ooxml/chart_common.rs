@@ -200,11 +200,117 @@ pub(crate) fn parse_ooxml_theme_colors(xml: &str) -> HashMap<String, Color> {
 /// 几乎相同的 parse_pptx_chart_xml，以 pptx.rs 版本（含系列颜色解析、
 /// gap_width_pct 解析）为基准。xlsx/docx 调用时 clr_map 传空表即可，
 /// normalize_scheme_color_slot 对空表有安全兜底，不会 panic。
+/// 一个系列的 <c:f> 引用文本(导入回填 source 用)。
+pub(crate) struct SerRefs {
+    pub name_f: Option<String>,
+    pub cat_f: Option<String>,
+    pub val_f: Option<String>,
+    /// 系列含 xVal/bubbleSize 的引用(散点/气泡),不参与回填
+    pub unsupported: bool,
+}
+
+/// 解析 `'My''s'!$A$2:$B$5` / `S!$B$1` → (sheet 名, r1, c1, r2, c2),均 0-based。
+pub(crate) fn parse_ref(f: &str) -> Option<(String, u32, u32, u32, u32)> {
+    let f = f.trim();
+    let pos = f.rfind('!')?;
+    let raw = &f[..pos];
+    let area = &f[pos + 1..];
+    let sheet = if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        raw[1..raw.len() - 1].replace("''", "'")
+    } else {
+        raw.to_string()
+    };
+    fn cell(s: &str) -> Option<(u32, u32)> {
+        let s = s.trim().trim_start_matches('$');
+        let i = s.find(|ch: char| !ch.is_ascii_alphabetic())?;
+        let (l, rest) = s.split_at(i);
+        if l.is_empty() || l.len() > 3 { return None; }
+        let mut c = 0u32;
+        for ch in l.chars() { c = c * 26 + (ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1); }
+        let r: u32 = rest.trim_start_matches('$').parse().ok()?;
+        if r == 0 { return None; }
+        Some((r - 1, c - 1))
+    }
+    let mut it = area.split(':');
+    let a = cell(it.next()?)?;
+    let b = match it.next() { Some(s) => cell(s)?, None => a };
+    if it.next().is_some() { return None; }
+    Some((sheet, a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)))
+}
+
+/// 由各系列的 <c:f> 合成 ChartSource;任何不整齐/不一致都返回 None(保持字面量快照)。
+pub(crate) fn source_from_refs(
+    m: &ChartModel,
+    refs: &[SerRefs],
+    idx: &dyn Fn(&str) -> Option<u32>,
+) -> Option<roe_model::impress::ChartSource> {
+    if !matches!(m.kind, ChartKind::Bar | ChartKind::HorizontalBar | ChartKind::Line
+        | ChartKind::Area | ChartKind::Radar | ChartKind::Pie | ChartKind::Doughnut) {
+        return None;
+    }
+    if refs.is_empty() || refs.len() != m.series.len() || refs.iter().any(|r| r.unsupported) {
+        return None;
+    }
+    let mut vals = Vec::new();
+    for r in refs {
+        let v = parse_ref(r.val_f.as_deref()?)?;
+        if v.1 > v.3 || v.2 != v.4 { return None; } // 必须单列
+        vals.push(v);
+    }
+    let v0 = vals[0].clone();
+    for (k, v) in vals.iter().enumerate() {
+        if v.0 != v0.0 || v.1 != v0.1 || v.3 != v0.3 { return None; }
+        if v.2 != v0.2 + k as u32 { return None; }
+    }
+    let nrows = (v0.3 - v0.1 + 1) as usize;
+    // 系列名:全有或全无
+    let n_name = refs.iter().filter(|r| r.name_f.is_some()).count();
+    let header_row = if n_name == 0 { false } else if n_name == refs.len() { true } else { return None };
+    if header_row {
+        let hr = v0.1.checked_sub(1)?;
+        for (k, r) in refs.iter().enumerate() {
+            let n = parse_ref(r.name_f.as_deref()?)?;
+            if n.0 != v0.0 || n.1 != hr || n.3 != hr || n.2 != v0.2 + k as u32 || n.4 != n.2 { return None; }
+        }
+    }
+    // 分类列:全有(同一引用)或全无
+    let n_cat = refs.iter().filter(|r| r.cat_f.is_some()).count();
+    let cat_col = if n_cat == 0 { false } else if n_cat == refs.len() { true } else { return None };
+    if cat_col {
+        let cc = v0.2.checked_sub(1)?;
+        for r in refs {
+            let c = parse_ref(r.cat_f.as_deref()?)?;
+            if c.0 != v0.0 || c.1 != v0.1 || c.3 != v0.3 || c.2 != cc || c.4 != cc { return None; }
+        }
+        if m.x_labels.len() != nrows { return None; }
+    }
+    if m.series.iter().any(|s| s.data.len() != nrows) { return None; }
+    let sheet = idx(&v0.0)?;
+    Some(roe_model::impress::ChartSource {
+        sheet,
+        r1: v0.1 - header_row as u32,
+        c1: v0.2 - cat_col as u32,
+        r2: v0.3,
+        c2: v0.2 + refs.len() as u32 - 1,
+        header_row,
+        cat_col,
+        pivot: None,
+    })
+}
+
 pub(crate) fn parse_ooxml_chart_xml(
     xml: &str,
     theme_colors: &HashMap<String, Color>,
     clr_map: &HashMap<String, String>,
 ) -> Option<ChartModel> {
+    parse_ooxml_chart_xml_with_refs(xml, theme_colors, clr_map).map(|(m, _)| m)
+}
+
+pub(crate) fn parse_ooxml_chart_xml_with_refs(
+    xml: &str,
+    theme_colors: &HashMap<String, Color>,
+    clr_map: &HashMap<String, String>,
+) -> Option<(ChartModel, Vec<SerRefs>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -212,6 +318,13 @@ pub(crate) fn parse_ooxml_chart_xml(
     let mut title = None::<String>;
     let mut x_labels: Vec<String> = Vec::new();
     let mut series: Vec<ChartSeries> = Vec::new();
+    let mut ser_refs: Vec<SerRefs> = Vec::new();
+    let mut in_f = false;
+    let mut f_buf = String::new();
+    let mut cur_name_f: Option<String> = None;
+    let mut cur_cat_f: Option<String> = None;
+    let mut cur_val_f: Option<String> = None;
+    let mut cur_ref_bad = false;
 
     let mut in_title = false;
     let mut in_title_t = false;
@@ -316,6 +429,7 @@ pub(crate) fn parse_ooxml_chart_xml(
                         cur_ser_rgb = None;
                         cur_ser_trend = false;
                     }
+                    b"f" if in_ser => { in_f = true; f_buf.clear(); }
                     b"spPr" if in_ser => { in_ser_sppr = true; }
                     b"tx" if in_ser => { in_ser_tx = true; ser_name_buf.clear(); }
                     b"t" if in_ser_tx => { in_ser_tx_t = true; }
@@ -478,6 +592,14 @@ pub(crate) fn parse_ooxml_chart_xml(
                         cur_x_labels.push(lab);
                         if in_xval { cur_xvals.push(cat_buf.trim().parse::<f64>().ok()); }
                     }
+                    b"f" if in_f => {
+                        in_f = false;
+                        let t = f_buf.trim().to_string();
+                        if in_xval || in_bsize { cur_ref_bad = true; }
+                        else if in_ser_tx { cur_name_f = Some(t); }
+                        else if in_cat { cur_cat_f = Some(t); }
+                        else if in_val { cur_val_f = Some(t); }
+                    }
                     b"formatCode" if in_fmt => { in_fmt = false; }
                     b"cat" | b"xVal" if in_cat => { in_cat = false; in_xval = false; }
                     b"pt" if in_val_pt => {
@@ -495,6 +617,12 @@ pub(crate) fn parse_ooxml_chart_xml(
                         if x_labels.is_empty() {
                             x_labels = cur_x_labels.drain(..).collect();
                         }
+                        ser_refs.push(SerRefs {
+                            name_f: cur_name_f.take(),
+                            cat_f: cur_cat_f.take(),
+                            val_f: cur_val_f.take(),
+                            unsupported: std::mem::take(&mut cur_ref_bad),
+                        });
                         let resolved_color = cur_ser_scheme_color.as_deref()
                             .and_then(|slot| theme_colors.get(normalize_scheme_color_slot(slot, clr_map)))
                             .copied();
@@ -524,6 +652,7 @@ pub(crate) fn parse_ooxml_chart_xml(
                 if in_cat_pt { cat_buf.push_str(&t); }
                 if in_fmt { cur_cat_fmt.push_str(&t); }
                 if in_val_pt { val_buf.push_str(&t); }
+                if in_f { f_buf.push_str(&t); }
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -541,7 +670,7 @@ pub(crate) fn parse_ooxml_chart_xml(
     if y_axis_label.is_empty() && y_axis_title_block {
         y_axis_label = roe_model::impress::DEFAULT_Y_AXIS_TITLE.to_string();
     }
-    Some(ChartModel {
+    let model = ChartModel {
         id: 0,
         kind, title, x_labels, series, x_pt: 0.0, y_pt: 0.0, width_pt: 300.0, height_pt: 300.0,
         show_legend: has_legend, show_grid: has_grid,
@@ -555,8 +684,115 @@ pub(crate) fn parse_ooxml_chart_xml(
         slice_border_color,
         data_labels,
         legend_pos,
-        source: None,
+        source: pivot_source_from_xml(xml),
+    };
+    Some((model, ser_refs))
+}
+
+/// 解析 `[文件名]工作表名!透视表名`,返回工作表名。
+/// 方括号内文件名忽略;工作表名带单引号时去引号并还原 `''`;再还原 XML 转义。
+fn parse_pivot_ref_sheet(text: &str) -> Option<String> {
+    let mut t = text.trim();
+    if t.starts_with('[') {
+        let e = t.find(']')?;
+        t = &t[e + 1..];
+    }
+    let bang = t.rfind('!')?;
+    let mut sheet = t[..bang].trim().to_string();
+    if sheet.len() >= 2 && sheet.starts_with('\'') && sheet.ends_with('\'') {
+        sheet = sheet[1..sheet.len() - 1].replace("''", "'");
+    }
+    let sheet = sheet
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    if sheet.is_empty() { None } else { Some(sheet) }
+}
+
+/// 在图表 XML 中找 `pivotSource/name` 的文本并解析出透视结果表所在工作表名。
+fn extract_pivot_source_sheet(xml: &str) -> Option<String> {
+    const TAG: &str = "pivotSource>";
+    let mut from = 0usize;
+    let start = loop {
+        let i = xml[from..].find(TAG)? + from;
+        let lt = xml[..i].rfind('<')?;
+        let between = &xml[lt + 1..i];
+        if !between.starts_with('/') && !between.contains('>') {
+            break i + TAG.len();
+        }
+        from = i + 1;
+    };
+    let end = xml[start..].find(TAG)? + start;
+    let inner = &xml[start..end];
+    let ni = inner.find("name>")?;
+    let rest = &inner[ni + "name>".len()..];
+    let te = rest.find('<')?;
+    parse_pivot_ref_sheet(&rest[..te])
+}
+
+/// 透视图:由 pivotSource 生成 ChartSource(pivot=Some(工作表名),区域字段为占位值,不参与取数)。
+fn pivot_source_from_xml(xml: &str) -> Option<roe_model::impress::ChartSource> {
+    let sheet_name = extract_pivot_source_sheet(xml)?;
+    Some(roe_model::impress::ChartSource {
+        sheet: 0,
+        r1: 0,
+        c1: 0,
+        r2: 0,
+        c2: 0,
+        header_row: false,
+        cat_col: true,
+        pivot: Some(sheet_name),
     })
+}
+
+#[cfg(test)]
+mod pivot_source_tests {
+    use super::*;
+
+    #[test]
+    fn ref_with_workbook_prefix() {
+        assert_eq!(parse_pivot_ref_sheet("[pivot_test.xlsx]Sheet1!PivotTable1"), Some("Sheet1".into()));
+    }
+
+    #[test]
+    fn ref_without_prefix() {
+        assert_eq!(parse_pivot_ref_sheet("Sheet1!PivotTable1"), Some("Sheet1".into()));
+    }
+
+    #[test]
+    fn ref_quoted_sheet_with_space_and_apostrophe() {
+        assert_eq!(parse_pivot_ref_sheet("[a.xlsx]'数据 透视'!PT"), Some("数据 透视".into()));
+        assert_eq!(parse_pivot_ref_sheet("[a.xlsx]'Bob''s'!PT"), Some("Bob's".into()));
+    }
+
+    #[test]
+    fn ref_invalid() {
+        assert_eq!(parse_pivot_ref_sheet(""), None);
+        assert_eq!(parse_pivot_ref_sheet("NoBang"), None);
+        assert_eq!(parse_pivot_ref_sheet("[a.xlsx]!PT"), None);
+    }
+
+    #[test]
+    fn extract_ignores_closing_tag_and_prefix() {
+        let x = "<c:chartSpace><c:pivotSource><c:name>[f.xlsx]S1!P</c:name><c:fmtId val=\"0\"/></c:pivotSource></c:chartSpace>";
+        assert_eq!(extract_pivot_source_sheet(x), Some("S1".into()));
+        assert_eq!(extract_pivot_source_sheet("<c:chartSpace></c:chartSpace>"), None);
+        let nop = "<chartSpace><pivotSource><name>S2!P</name></pivotSource></chartSpace>";
+        assert_eq!(extract_pivot_source_sheet(nop), Some("S2".into()));
+    }
+
+    #[test]
+    fn whole_chart_gets_pivot_source() {
+        let xml = r#"<c:chartSpace xmlns:c="c"><c:pivotSource><c:name>[a.xlsx]Sheet1!PT</c:name><c:fmtId val="0"/></c:pivotSource><c:chart><c:plotArea><c:barChart><c:ser><c:idx val="0"/><c:val><c:numRef><c:f>S!$B$2</c:f><c:numCache><c:ptCount val="1"/><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#;
+        let m = parse_ooxml_chart_xml(xml, &HashMap::new(), &HashMap::new()).expect("chart");
+        let src = m.source.expect("source");
+        assert_eq!(src.pivot, Some("Sheet1".to_string()));
+        let plain = xml.replace("<c:pivotSource><c:name>[a.xlsx]Sheet1!PT</c:name><c:fmtId val=\"0\"/></c:pivotSource>", "");
+        let m2 = parse_ooxml_chart_xml(&plain, &HashMap::new(), &HashMap::new()).expect("chart");
+        assert!(m2.source.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -661,5 +897,77 @@ mod stock_tests {
         assert_eq!(m.series.len(), 4);
         assert_eq!(m.x_labels, vec!["2002/1/5".to_string(), "2002/1/6".to_string()]);
         assert_eq!(m.series[3].data, vec![13.0, 23.0]);
+    }
+}
+
+
+#[cfg(test)]
+mod ref_parse_tests {
+    use super::*;
+    use roe_model::impress::ChartSource;
+
+    fn model(src: Option<serde_json::Value>) -> ChartModel {
+        let mut v = serde_json::json!({
+            "kind": "Bar", "title": "T", "x_labels": ["a", "b"],
+            "series": [{"name": "S1", "data": [1.0, 2.0]}, {"name": "S2", "data": [3.0, 4.0]}],
+            "show_legend": true
+        });
+        if let Some(s) = src { v["source"] = s; }
+        serde_json::from_value(v).unwrap()
+    }
+    fn parse_back(xml: &str) -> (ChartModel, Vec<SerRefs>) {
+        parse_ooxml_chart_xml_with_refs(xml, &HashMap::new(), &HashMap::new()).expect("parse")
+    }
+
+    #[test]
+    fn parse_ref_cases() {
+        assert_eq!(parse_ref("'My''s'!$B$1"), Some(("My's".into(), 0, 1, 0, 1)));
+        assert_eq!(parse_ref("S!$A$2:$A$4"), Some(("S".into(), 1, 0, 3, 0)));
+        assert_eq!(parse_ref("S!$AA$10"), Some(("S".into(), 9, 26, 9, 26)));
+        assert_eq!(parse_ref("no_bang"), None);
+    }
+
+    #[test]
+    fn write_then_read_restores_source() {
+        let src = serde_json::json!({"sheet": 1, "r1": 0, "c1": 0, "r2": 2, "c2": 2,
+            "header_row": true, "cat_col": true});
+        let m = model(Some(src));
+        let xml = crate::ooxml::chart_writer::chart_to_xml_xlsx(&m, &["x", "My's"]);
+        let (back, refs) = parse_back(&xml);
+        let names = ["x", "My's"];
+        let idx = |n: &str| names.iter().position(|s| s.eq_ignore_ascii_case(n)).map(|i| i as u32);
+        let got = source_from_refs(&back, &refs, &idx);
+        assert_eq!(got, Some(ChartSource { sheet: 1, r1: 0, c1: 0, r2: 2, c2: 2, header_row: true, cat_col: true, pivot: None }));
+    }
+
+    #[test]
+    fn write_then_read_no_header_no_cat() {
+        let src = serde_json::json!({"sheet": 0, "r1": 3, "c1": 1, "r2": 4, "c2": 2,
+            "header_row": false, "cat_col": false});
+        let m = model(Some(src));
+        let xml = crate::ooxml::chart_writer::chart_to_xml_xlsx(&m, &["d"]);
+        let (back, refs) = parse_back(&xml);
+        let idx = |n: &str| if n == "d" { Some(0) } else { None };
+        let got = source_from_refs(&back, &refs, &idx);
+        assert_eq!(got, Some(ChartSource { sheet: 0, r1: 3, c1: 1, r2: 4, c2: 2, header_row: false, cat_col: false, pivot: None }));
+    }
+
+    #[test]
+    fn literal_chart_has_no_source() {
+        let m = model(None);
+        let xml = crate::ooxml::chart_writer::chart_to_xml_literal(&m);
+        let (back, refs) = parse_back(&xml);
+        assert!(source_from_refs(&back, &refs, &|_| Some(0)).is_none());
+    }
+
+    #[test]
+    fn unknown_sheet_or_gap_columns_not_bound() {
+        let src = serde_json::json!({"sheet": 0, "r1": 0, "c1": 0, "r2": 2, "c2": 2,
+            "header_row": true, "cat_col": true});
+        let xml = crate::ooxml::chart_writer::chart_to_xml_xlsx(&model(Some(src)), &["d"]);
+        let (back, mut refs) = parse_back(&xml);
+        assert!(source_from_refs(&back, &refs, &|_| None).is_none());
+        refs[1].val_f = Some("'d'!$E$2:$E$3".into()); // 列不连续
+        assert!(source_from_refs(&back, &refs, &|_| Some(0)).is_none());
     }
 }

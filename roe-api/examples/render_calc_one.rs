@@ -18,7 +18,9 @@ fn main() {
     let max_rows = 50u32;
     for i in 0..wb.sheets.len() {
         let sheet_name = wb.sheets[i].name.clone();
-        let mut renderer = roe_core::tile::CalcTileRenderer::new(&wb);
+        let evaluator = Box::new(roe_calc::CachedEvaluator::new(&wb));
+        let mut renderer = roe_core::tile::CalcTileRenderer::new(&wb)
+            .with_formula_evaluator(evaluator);
         renderer.sheet_idx = i;
         // v122: 迁移至 render_viewport_into（roe-ext_progress_v114第二步）
         let sheet = &wb.sheets[i];

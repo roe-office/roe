@@ -117,7 +117,7 @@ mod tests {
             id: 0, data_base64: String::new(), mime: "image/png".into(),
             width_pt: 100.0, height_pt: 50.0, x_pt: 10.0, y_pt: 20.0, rot: 0.0, hidden: false,
         });
-        sh.floating_shapes.push(FloatingShape { stroke: Some(crate::common::StrokeStyle { color: crate::common::Color { r: 0, g: 0, b: 255, a: 255 }, width: 2.0 }),
+        sh.floating_shapes.push(FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: Some(crate::common::StrokeStyle { color: crate::common::Color { r: 0, g: 0, b: 255, a: 255 }, width: 2.0 }),
             id: 0, x_pt: 1.0, y_pt: 2.0, width_pt: 30.0, height_pt: 40.0, rot: 90.0, flip_v: false,
             geometry: ShapeGeometry::Ellipse, fill: Some(crate::common::FillStyle::Solid(crate::common::Color { r: 255, g: 128, b: 0, a: 255 })),
             text_content: vec![Paragraph {

@@ -105,6 +105,30 @@ pub fn apply_tint(rgb: [u8; 3], tint: f32) -> [u8; 3] {
     hsl_to_rgb(h, s, l2.clamp(0.0, 1.0))
 }
 
+/// v355: 透视表内置样式的 headerRow/totalRow 底色(两者同色)。
+/// 颜色 = 主题色索引 + tint(不写死 RGB),取自 ONLYOFFICE presetTableStyles.xml;
+/// 目前只有 PivotStyleLight16,其余样式返回 None(保持不画底色的现行为)。
+pub fn pivot_style_fill(name: &str, pal: &[[u8; 3]]) -> Option<[u8; 3]> {
+    let pal: &[[u8; 3]] = if pal.len() >= 10 { pal } else { &DEFAULT_PALETTE };
+    match name {
+        "PivotStyleLight16" => Some(resolve_color(ThemeColor { theme: 4, tint: 0.79998168889431442 }, pal)),
+        // v356: Light17 取主题 accent2(索引5) tint 0.8,依据 pivot_1col/1row/test 三张 ONLYOFFICE 截图肉眼一致,tint 为反推
+        "PivotStyleLight17" => Some(resolve_color(ThemeColor { theme: 5, tint: 0.79998168889431442 }, pal)),
+        // v357: Light20 取主题索引8(accent5) tint 0.79998168889431442,取自 ONLYOFFICE presetTableStyles.xml 真值
+        "PivotStyleLight20" => Some(resolve_color(ThemeColor { theme: 8, tint: 0.79998168889431442 }, pal)),
+        // v356: WPS 预设样式 PivotStylePreset2_AccentN(N=1..6) -> 主题 accentN(索引 N+3), tint 0.8(按截图反推,未取自预设表)
+        n if n.starts_with("PivotStylePreset2_Accent") => {
+            let k: u8 = n["PivotStylePreset2_Accent".len()..].parse().ok()?;
+            if (1..=6).contains(&k) {
+                Some(resolve_color(ThemeColor { theme: k + 3, tint: 0.8 }, pal))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn resolve_color(c: ThemeColor, pal: &[[u8; 3]]) -> [u8; 3] {
     let i = c.theme as usize;
     let base = pal.get(i).copied()

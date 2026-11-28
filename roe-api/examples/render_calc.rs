@@ -12,7 +12,7 @@ fn main() {
         println!("sheet {}: {} floating_images", i, sheet.floating_images.len());
     }
     let sheet = &wb.sheets[0];
-    let mut renderer = roe_core::tile::CalcTileRenderer::new(&wb);
+    let mut renderer = roe_api::test_support::new_renderer(&wb);
     let max_cols = 20u32;
     let max_rows = 50u32;
     let cfg = &renderer.config;

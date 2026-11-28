@@ -1022,6 +1022,7 @@ mod tests {
                 format: CellFormat::default(),
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
 
         let wb = Workbook {
@@ -1059,6 +1060,7 @@ mod tests {
                 max_color: "#63BE7B".to_string(),
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
 
         let mut out = String::new();
@@ -1093,6 +1095,7 @@ mod tests {
                 axis_position: "automatic".to_string(),
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
 
         let mut out = String::new();
@@ -1125,6 +1128,7 @@ mod tests {
                 tier_overrides: None,
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
 
         let mut out = String::new();
@@ -1447,7 +1451,7 @@ mod tests {
         // number+formula 混合，全 clean（无 cond_fmt/validation/filter），
         // 小体量基线样本。
         run_real_file_roundtrip_ods(
-            "/home/yong/Projects/roe/test_samples/curated/ods/small__sc_data_ods__tdf151046.ods",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/ods/small__sc_data_ods__tdf151046.ods"),
         );
     }
 
@@ -1456,7 +1460,7 @@ mod tests {
         // 探测脚本挑选：18 cells，number/text/formula 三种类型都覆盖，
         // 全 clean，中等复杂度主力基线样本。
         run_real_file_roundtrip_ods(
-            "/home/yong/Projects/roe/test_samples/curated/ods/small__sc_uicalc_data__tdf146795.ods",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/ods/small__sc_uicalc_data__tdf146795.ods"),
         );
     }
 }

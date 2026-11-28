@@ -3454,7 +3454,7 @@ mod tests {
         // docx_writer 范围内，实际效果是"退化成纯文字 run"的高 run 密度
         // 样本，用于压测大量 run 拼接/写出/读回的正确性。
         run_real_file_roundtrip_docx(
-            "/home/yong/Projects/roe/test_samples/curated/docx/mid__sw_ooxmlexport_data__CommentDone.docx",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/docx/mid__sw_ooxmlexport_data__CommentDone.docx"),
         );
     }
 
@@ -3463,7 +3463,7 @@ mod tests {
         // 探测脚本挑选：3 paragraphs / 6 runs / 0 empty，全 clean，styled
         // paragraphs 全覆盖，作为中等复杂度的主力基线样本。
         run_real_file_roundtrip_docx(
-            "/home/yong/Projects/roe/test_samples/curated/docx/small__sw_ooxmlexport_data__tdf133924.docx",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/docx/small__sw_ooxmlexport_data__tdf133924.docx"),
         );
     }
 
@@ -3472,7 +3472,7 @@ mod tests {
         // 探测脚本挑选：3 paragraphs / 10 runs / 1 empty paragraph，全
         // clean，专门覆盖"空段落"（zero-length text）这个边界场景。
         run_real_file_roundtrip_docx(
-            "/home/yong/Projects/roe/test_samples/curated/docx/small__sw_uiwriter_data__fdo72942-insert.docx",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/docx/small__sw_uiwriter_data__fdo72942-insert.docx"),
         );
     }
 

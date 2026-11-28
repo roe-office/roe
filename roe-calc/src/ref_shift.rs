@@ -50,6 +50,12 @@ fn map_span(lo: u32, hi: u32, at: u32, count: i64, max: u32) -> Option<(u32, u32
     }
 }
 
+/// 区间平移(0 基含端点),语义同公式引用;整段被删返回 None。
+pub fn shift_span(lo: u32, hi: u32, at: u32, count: i64, axis: Axis) -> Option<(u32, u32)> {
+    let max = match axis { Axis::Row => MAX_ROWS, Axis::Col => MAX_COLS };
+    map_span(lo, hi, at, count, max)
+}
+
 fn col_letters(col1: u32) -> String {
     let mut n = col1;
     let mut s = Vec::new();

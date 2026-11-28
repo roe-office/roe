@@ -65,6 +65,23 @@ impl XlsxWriter {
         }
         let n_pivots = pivot_ord as usize;
         let content_types = pvw::append_pivot_content_types(content_types, n_pivots);
+        // v373:切片器写出计划(透视表确实写出的 sheet 才写;数值字段等跳过)
+        let mut slicer_plans: Vec<Vec<pvw::SlicerWrite>> = Vec::new();
+        let mut sl_cache_no = 0usize;
+        let mut sl_used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for i in 0..workbook.sheets.len() {
+            let v = match pivot_specs.get(i).and_then(|o| o.as_ref()) {
+                Some(sp) => pvw::build_slicers(&workbook.sheets, i, sp, &mut sl_cache_no, &mut sl_used),
+                None => Vec::new(),
+            };
+            slicer_plans.push(v);
+        }
+        let n_sl_parts = slicer_plans.iter().filter(|v| !v.is_empty()).count();
+        let sl_extra_drawings = workbook.sheets.iter().zip(slicer_plans.iter())
+            .filter(|(s, v)| !v.is_empty() && s.floating_charts.is_empty() && s.floating_stat_charts.is_empty()
+                && s.floating_images.is_empty() && s.floating_shapes.is_empty())
+            .count();
+        let content_types = pvw::append_slicer_content_types(content_types, sl_cache_no, n_sl_parts, total_drawings, sl_extra_drawings);
         let root_rels = write_root_rels();
         let mut workbook_xml = write_workbook_xml(workbook);
         let mut workbook_rels = write_workbook_rels(workbook.sheets.len(), with_theme);
@@ -79,6 +96,25 @@ impl XlsxWriter {
             }
             workbook_rels = workbook_rels.replacen("</Relationships>", &format!("{rel_add}</Relationships>"), 1);
             workbook_xml = workbook_xml.replacen("</workbook>", &format!("{}</workbook>", pvw::workbook_pivot_caches_xml(&entries)), 1);
+        }
+        if sl_cache_no > 0 {
+            let mut rids: Vec<String> = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            let mut rel_add = String::new();
+            for plan in &slicer_plans {
+                for s in plan {
+                    let rid = format!("rIdSc{}", s.cache_no);
+                    rel_add.push_str(&format!(
+                        r#"<Relationship Id="{rid}" Type="http://schemas.microsoft.com/office/2007/relationships/slicerCache" Target="slicerCaches/slicerCache{}.xml"/>"#,
+                        s.cache_no
+                    ));
+                    rids.push(rid);
+                    names.push(s.cache_name.clone());
+                }
+            }
+            workbook_rels = workbook_rels.replacen("</Relationships>", &format!("{rel_add}</Relationships>"), 1);
+            workbook_xml = pvw::inject_defined_names(workbook_xml, &names);
+            workbook_xml = workbook_xml.replacen("</workbook>", &format!("{}</workbook>", pvw::workbook_slicer_caches_xml(&rids)), 1);
         }
         let shared_strings_xml = write_shared_strings_xml(&sst);
         let styles_xml = styles.write_styles_xml();
@@ -96,6 +132,11 @@ impl XlsxWriter {
         write_zip_entry(&mut zw, opts, "xl/_rels/workbook.xml.rels", &workbook_rels)?;
         write_zip_entry(&mut zw, opts, "xl/sharedStrings.xml", &shared_strings_xml)?;
 write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
+        for plan in &slicer_plans {
+            for s in plan {
+                write_zip_entry(&mut zw, opts, &format!("xl/slicerCaches/slicerCache{}.xml", s.cache_no), &pvw::slicer_cache_xml(s))?;
+            }
+        }
         if with_theme {
             let pal: Option<&Vec<[u8; 3]>> = workbook.sheets.iter()
                 .flat_map(|sh| sh.tables.iter())
@@ -105,6 +146,7 @@ write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
         }
 
         let mut drawing_no = 0usize;
+        let mut slicer_part_no = 0usize;
         let mut media_no = 0usize;
         let mut chart_no = 0usize;
         let mut stat_no = 0usize;
@@ -120,7 +162,15 @@ write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
             if let Some(Some(sp)) = pivot_specs.get(idx) {
                 pv_rel = pvw::sheet_pivot_rel("rIdPv1", sp.cache_id as usize);
             }
-            if n_charts + n_stat + n_obj > 0 {
+            let sl_plan = &slicer_plans[idx];
+            if !sl_plan.is_empty() {
+                slicer_part_no += 1;
+                pv_rel.push_str(&format!(
+                    r#"<Relationship Id="rIdSl1" Type="http://schemas.microsoft.com/office/2007/relationships/slicer" Target="../slicers/slicer{slicer_part_no}.xml"/>"#
+                ));
+                write_zip_entry(&mut zw, opts, &format!("xl/slicers/slicer{slicer_part_no}.xml"), &pvw::slicers_part_xml(sl_plan))?;
+            }
+            if n_charts + n_stat + n_obj + sl_plan.len() > 0 {
                 drawing_no += 1;
                 sheet_xml = inject_drawing(sheet_xml, &write_ext_lst_xml(sheet), "rIdDr1");
                 drawing_rel = format!(
@@ -138,7 +188,21 @@ write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
                     write_zip_entry(
                         &mut zw, opts,
                         &format!("xl/charts/chart{chart_no}.xml"),
-                        &crate::ooxml::chart_writer::chart_to_xml_literal(ch),
+                        &{
+                            let names: Vec<&str> = workbook.sheets.iter().map(|s| s.name.as_str()).collect();
+                            // 透视图:按 source.pivot(工作表名)找到确实写出了透视表的 sheet,引用写出时的透视表名
+                            let pivot_ref: Option<String> = ch.source.as_ref()
+                                .and_then(|s| s.pivot.as_ref())
+                                .and_then(|pn| workbook.sheets.iter().position(|s| &s.name == pn))
+                                .and_then(|pi| pivot_specs.get(pi).and_then(|o| o.as_ref()).map(|sp| {
+                                    // WPS 要求 [文件名]工作表!透视表名;writer 拿不到保存名,先用占位(WPS 实测不校验)
+                                    let sn = &workbook.sheets[pi].name;
+                                    let sn = if sn.chars().all(|c| c.is_alphanumeric() || c == '_') { sn.clone() }
+                                        else { format!("'{}'", sn.replace('\'', "''")) };
+                                    format!("[roe.xlsx]{}!{}", sn, sp.name)
+                                }));
+                            crate::ooxml::chart_writer::chart_to_xml_xlsx_pivot(ch, &names, pivot_ref.as_deref())
+                        },
                     )?;
                 }
                 for (k, sc) in sheet.floating_stat_charts.iter().enumerate() {
@@ -158,6 +222,9 @@ write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
                     &sheet.floating_images, &sheet.floating_shapes, n_charts + n_stat + 2, &mut media_no);
                 frames.push_str(&objs.frames);
                 d_rels.push_str(&objs.rels);
+                for (k, s) in sl_plan.iter().enumerate() {
+                    frames.push_str(&pvw::slicer_anchor_xml(s, n_charts + n_stat + n_obj + 3 + k));
+                }
                 crate::ooxml::xlsx_drawing_writer::write_media(&mut zw, opts, &objs.media)
                     .map_err(|e| ParseError::Malformed(format!("write media failed: {e}")))?;
                 let drawing_xml = format!(
@@ -201,6 +268,9 @@ write_zip_entry(&mut zw, opts, "xl/styles.xml", &styles_xml)?;
                     write_zip_entry(&mut zw, opts, &format!("xl/pivotTables/_rels/pivotTable{no}.xml.rels"), &pvw::pivot_table_rels_xml(no))?;
                     write_zip_entry(&mut zw, opts, &format!("xl/pivotCache/pivotCacheDefinition{no}.xml"), &cd)?;
                 }
+            }
+            if !sl_plan.is_empty() {
+                sheet_xml = pvw::inject_slicer_list(sheet_xml, "rIdSl1");
             }
             let path = format!("xl/worksheets/sheet{}.xml", idx + 1);
             write_zip_entry(&mut zw, opts, &path, &sheet_xml)?;
@@ -941,15 +1011,20 @@ fn write_cell_xml(addr: &str, val: &CellValue, sst: &SharedStringTable, xf_idx: 
             let idx = sst.index.get(s).copied().unwrap_or(0);
             format!(r#"<c r="{addr}"{s_attr} t="s"><v>{idx}</v></c>"#)
         }
-        CellValue::Formula { source, .. } => {
+        CellValue::Formula { source, cached } => {
             // 内存模型存储形如 "=SUM(A1:A10)"，OOXML <f> 标签内不含开头的 "="
             let f_body = source.strip_prefix('=').unwrap_or(source);
             let f_body = &quote_sheet_refs_in_formula(f_body);
             let f_body = &prefix_xlfn_functions(f_body);
-            format!(
-                r#"<c r="{addr}"{s_attr}><f>{}</f></c>"#,
-                xml_escape_text(f_body)
-            )
+            let f_esc = xml_escape_text(f_body);
+            // v340: 同时写出缓存值 <v>(按类型带 t 属性),否则别的软件看不到公式结果
+            match &**cached {
+                CellValue::Number(n) => format!(r#"<c r="{addr}"{s_attr}><f>{f_esc}</f><v>{n}</v></c>"#),
+                CellValue::Text(t) => format!(r#"<c r="{addr}"{s_attr} t="str"><f>{f_esc}</f><v>{}</v></c>"#, xml_escape_text(t)),
+                CellValue::Bool(b) => format!(r#"<c r="{addr}"{s_attr} t="b"><f>{f_esc}</f><v>{}</v></c>"#, if *b { 1 } else { 0 }),
+                CellValue::Error(e) => format!(r#"<c r="{addr}"{s_attr} t="e"><f>{f_esc}</f><v>{}</v></c>"#, cell_error_to_str(*e)),
+                _ => format!(r#"<c r="{addr}"{s_attr}><f>{f_esc}</f></c>"#),
+            }
         }
         CellValue::Bool(b) => {
             format!(r#"<c r="{addr}"{s_attr} t="b"><v>{}</v></c>"#, if *b { 1 } else { 0 })
@@ -2015,6 +2090,7 @@ mod tests {
                 },
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
 
         let wb = make_workbook(sheet);
@@ -2067,6 +2143,7 @@ mod tests {
                 },
             },
             stop_if_true: false,
+            priority: u32::MAX,
         });
         let wb = make_workbook(sheet);
         let bytes = XlsxWriter::write(&wb).expect("write failed");
@@ -2090,6 +2167,7 @@ mod tests {
             range: roe_model::calc::CellRange { sheet: String::new(), start: (r1, c1), end: (r2, c2) },
             kind,
             stop_if_true: stop,
+            priority: u32::MAX,
         }
     }
 
@@ -2983,5 +3061,62 @@ mod pivot_write_tests {
         let m = parsed.sheets.iter().find_map(|s| s.pivot.as_ref()).expect("pivot 读回");
         assert_eq!(m.row_field_names, vec!["Category".to_string()]);
         assert_eq!(m.source_ref.as_deref(), Some("A1:C4"));
+    }
+
+    fn wb_with_slicers() -> Workbook {
+        use roe_model::calc::SlicerDef;
+        let mut wb = mk_wb(Some("Sales"));
+        let m = wb.sheets[0].pivot.as_mut().unwrap();
+        m.slicers = vec![
+            SlicerDef { id: 1, field: "Category".into(), x: 10.0, y: 20.0, w: 140.0, h: 200.0, ..Default::default() },
+            SlicerDef { id: 2, field: "Sales".into(), x: 200.0, y: 20.0, w: 140.0, h: 200.0, ..Default::default() },
+        ];
+        m.field_filters.insert("Category".into(), vec!["电子".into()]);
+        wb
+    }
+
+    #[test]
+    fn slicer_parts_written_and_wired() {
+        let bytes = XlsxWriter::write(&wb_with_slicers()).expect("write");
+        let parts = read_all(&bytes);
+        // 部件:数值字段 Sales 被跳过,只有一个 cache
+        let c1 = get(&parts, "xl/slicerCaches/slicerCache1.xml").expect("slicerCache1");
+        assert!(get(&parts, "xl/slicerCaches/slicerCache2.xml").is_none(), "数值字段切片器应跳过");
+        assert!(c1.contains(r#"sourceName="Category""#) && c1.contains(r#"<pivotTable tabId="1""#), "{c1}");
+        assert!(c1.contains(r#"<i x="0"/>"#) && c1.contains(r#"<i x="1" s="1"/>"#), "食品未选/电子选中: {c1}");
+        let sl = get(&parts, "xl/slicers/slicer1.xml").expect("slicer1");
+        assert!(sl.contains(r#"cache="Slicer_Category""#) && sl.matches("<slicer ").count() == 1, "{sl}");
+        // Content_Types:两条 slicer + 仅切片器 sheet 的 drawing
+        let ct = get(&parts, "[Content_Types].xml").unwrap();
+        assert!(ct.contains("slicerCache1.xml") && ct.contains("/xl/slicers/slicer1.xml"), "{ct}");
+        assert!(ct.contains("/xl/drawings/drawing1.xml"), "仅切片器也要有 drawing Override: {ct}");
+        // workbook
+        let wbx = get(&parts, "xl/workbook.xml").unwrap();
+        assert!(wbx.contains(r#"<definedName name="Slicer_Category">#N/A</definedName>"#), "{wbx}");
+        assert!(wbx.contains("x14:slicerCaches") && wbx.contains("<pivotCaches"), "{wbx}");
+        assert!(wbx.find("<pivotCaches").unwrap() < wbx.find("<extLst>").unwrap(), "extLst 须在 pivotCaches 之后");
+        let wr = get(&parts, "xl/_rels/workbook.xml.rels").unwrap();
+        assert!(wr.contains("relationships/slicerCache") && wr.contains("slicerCaches/slicerCache1.xml"), "{wr}");
+        // sheet rels / sheet xml
+        let sr = get(&parts, "xl/worksheets/_rels/sheet1.xml.rels").expect("sheet1 rels");
+        assert!(sr.contains("relationships/slicer\"") && sr.contains("../slicers/slicer1.xml"), "{sr}");
+        assert!(sr.contains("../drawings/drawing1.xml") && sr.contains("pivotTable1.xml"), "{sr}");
+        let sx = get(&parts, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(sx.contains("x14:slicerList") && sx.matches("<extLst>").count() == 1 && sx.contains("<drawing r:id="), "{sx}");
+        // drawing
+        let d = get(&parts, "xl/drawings/drawing1.xml").expect("drawing1");
+        assert!(d.contains("drawing/2010/slicer") && d.contains(r#"name="Category""#), "{d}");
+    }
+
+    #[test]
+    fn slicer_not_written_when_pivot_degrades() {
+        use roe_model::calc::SlicerDef;
+        let mut wb = mk_wb(None); // 透视表降级不写出
+        wb.sheets[0].pivot.as_mut().unwrap().slicers =
+            vec![SlicerDef { id: 1, field: "Category".into(), w: 100.0, h: 100.0, ..Default::default() }];
+        let parts = read_all(&XlsxWriter::write(&wb).expect("write"));
+        assert!(!parts.iter().any(|(n, _)| n.contains("slicer")), "透视表未写出时不应有切片器部件");
+        assert!(!get(&parts, "[Content_Types].xml").unwrap().to_lowercase().contains("slicer"));
+        assert!(!get(&parts, "xl/workbook.xml").unwrap().contains("slicerCaches"));
     }
 }

@@ -14,6 +14,37 @@ pub fn parse_cache_definition(xml: &str) -> (Vec<String>, Vec<Vec<String>>) {
     (field_names, shared_items)
 }
 
+/// v350: 扫描 pivotCacheDefinition,返回 sharedItems 带 containsDate="1" 的 cacheField 名。
+pub fn parse_cache_date_fields(xml: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut cur = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = e.name().as_ref().to_vec();
+                if name == b"cacheField" {
+                    cur = e.attributes().filter_map(|a| a.ok())
+                        .find(|a| a.key.as_ref() == b"name")
+                        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+                        .unwrap_or_default();
+                } else if name == b"fieldGroup" {
+                    // 带分组(按年/月等)的字段显示分组项,不是日期,从日期字段名单剔除
+                    out.retain(|x| *x != cur);
+                } else if name == b"sharedItems" {
+                    let is_date = e.attributes().filter_map(|a| a.ok())
+                        .any(|a| a.key.as_ref() == b"containsDate" && (a.value.as_ref() == b"1" || a.value.as_ref() == b"true"));
+                    if is_date && !cur.is_empty() && !out.contains(&cur) { out.push(cur.clone()); }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 完整版：额外返回数据源 sheet 名和范围（worksheetSource ref/sheet 属性）
 pub fn parse_cache_definition_full(xml: &str) -> (Vec<String>, Vec<Vec<String>>, Option<String>, Option<String>) {
     let mut field_names: Vec<String> = Vec::new();
@@ -147,6 +178,122 @@ fn parse_cell_ref_bottom_right(ref_str: &str) -> Option<(u32, u32)> {
     Some((row, col))
 }
 
+/// v334 ROOT-142c: 公开 ref 解析(0-indexed),供 xlsx.rs 裁剪数据源。
+pub fn parse_ref_top_left_pub(r: &str) -> Option<(u32, u32)> { parse_cell_ref_top_left(r) }
+pub fn parse_ref_bottom_right_pub(r: &str) -> Option<(u32, u32)> { parse_cell_ref_bottom_right(r) }
+
+/// v334 ROOT-142b: 取 pivotTableDefinition 根标签的 (dataOnRows, rowGrandTotals, colGrandTotals)。
+/// 缺省值:dataOnRows=false,两个总计=true(与 OOXML 默认一致)。
+pub fn parse_pivot_flags(xml: &str) -> (bool, bool, bool) {
+    let Some(pos) = xml.find("<pivotTableDefinition") else { return (false, true, true) };
+    let tail = &xml[pos..];
+    let Some(end) = tail.find('>') else { return (false, true, true) };
+    let tag = &tail[..end];
+    let attr = |name: &str| -> Option<bool> {
+        let key = format!(" {}=\"", name);
+        let i = tag.find(&key)? + key.len();
+        let v = &tag[i..];
+        let v = &v[..v.find('"')?];
+        Some(v == "1" || v == "true")
+    };
+    (
+        attr("dataOnRows").unwrap_or(false),
+        attr("rowGrandTotals").unwrap_or(true),
+        attr("colGrandTotals").unwrap_or(true),
+    )
+}
+
+/// v336 ROOT-142d: 取 (行小计开, 列小计开)。某方向至少有一个轴字段,且这些字段全部
+/// defaultSubtotal="0" 时该方向小计关;其余(含缺省、混合情况)为开。
+pub fn parse_pivot_subtotal_flags(xml: &str) -> (bool, bool) {
+    let (mut row_n, mut row_off, mut col_n, mut col_off) = (0u32, 0u32, 0u32, 0u32);
+    let mut rest = xml;
+    while let Some(i) = rest.find("<pivotField ") {
+        let tail = &rest[i..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        let tag = &tail[..end];
+        let off = tag.contains("defaultSubtotal=\"0\"") || tag.contains("defaultSubtotal=\"false\"");
+        if tag.contains("axis=\"axisRow\"") {
+            row_n += 1;
+            if off { row_off += 1; }
+        } else if tag.contains("axis=\"axisCol\"") {
+            col_n += 1;
+            if off { col_off += 1; }
+        }
+        rest = &tail[end..];
+    }
+    (!(row_n > 0 && row_off == row_n), !(col_n > 0 && col_off == col_n))
+}
+
+/// v351: 行字段逐层小计关闭掩码。第 k 位(k 按 rowFields 显示顺序,x=-2 数据字段占位不计层)
+/// 为 1,表示该层字段 defaultSubtotal="0"(不画该层小计)。缺省为开(位为 0)。
+pub fn parse_pivot_row_subtotal_off_mask(xml: &str) -> u64 {
+    let mut off_by_idx: Vec<bool> = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<pivotField ") {
+        let tail = &rest[i..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        let tag = &tail[..end];
+        off_by_idx.push(tag.contains("defaultSubtotal=\"0\"") || tag.contains("defaultSubtotal=\"false\""));
+        rest = &tail[end..];
+    }
+    let mut mask = 0u64;
+    if let Some(p) = xml.find("<rowFields") {
+        let seg = &xml[p..];
+        let seg = seg.split("</rowFields>").next().unwrap_or(seg);
+        let mut level = 0usize;
+        let mut r = seg;
+        while let Some(i) = r.find("<field ") {
+            let tail = &r[i..];
+            let end = tail.find('>').unwrap_or(tail.len());
+            let tag = &tail[..end];
+            r = &tail[end..];
+            let x = tag.find("x=\"").and_then(|q| {
+                let s = &tag[q + 3..];
+                s.find('"').and_then(|e| s[..e].parse::<i32>().ok())
+            });
+            if let Some(v) = x {
+                if v >= 0 {
+                    if off_by_idx.get(v as usize).copied().unwrap_or(false) && level < 64 {
+                        mask |= 1u64 << level;
+                    }
+                    level += 1;
+                }
+            }
+        }
+    }
+    mask
+}
+
+/// v336 ROOT-142g: 所有行轴字段都带 x14 fillDownLabels="1" 时为 true(重复所有项目标签)。
+pub fn parse_pivot_fill_down_labels(xml: &str) -> bool {
+    let (mut n, mut on) = (0u32, 0u32);
+    let mut it = xml.split("<pivotField ").skip(1);
+    while let Some(seg) = it.next() {
+        let head = seg.split('>').next().unwrap_or("");
+        if !head.contains("axis=\"axisRow\"") { continue; }
+        n += 1;
+        let body = seg.split("</pivotField>").next().unwrap_or(seg);
+        if body.contains("fillDownLabels=\"1\"") { on += 1; }
+    }
+    n > 0 && on == n
+}
+
+/// v334 ROOT-133a: 取 <location ref="G4:K7"/> 的范围,返回 (r1,c1,r2,c2),均 0-indexed。
+/// 用于只清空透视表自己的静态快照区域,避免误伤同 sheet 的源数据。
+pub fn parse_pivot_location(xml: &str) -> Option<(u32, u32, u32, u32)> {
+    let pos = xml.find("<location")?;
+    let tail = &xml[pos..];
+    let end = tail.find('>')?;
+    let tag = &tail[..end];
+    let rpos = tag.find("ref=\"")? + 5;
+    let rest = &tag[rpos..];
+    let ref_str = &rest[..rest.find('"')?];
+    let (r1, c1) = parse_cell_ref_top_left(ref_str)?;
+    let (r2, c2) = parse_cell_ref_bottom_right(ref_str)?;
+    Some((r1, c1, r2, c2))
+}
+
 /// v156：B路径接线专用 —— 从 pivotTable.xml 提取"透视表配置"（字段轴分类、
 /// 值字段聚合方式），不构建 row_tree/col_tree（那部分依赖有bug的
 /// expand_to_tree，见v153 3.3节，A路径整体禁用后不再使用）。
@@ -169,6 +316,96 @@ pub struct PivotConfigExtract {
     /// 筛选字段名列表（不含用户已选中的具体筛选值 —— 项目当前未实现
     /// 透视表筛选功能，本函数只收集字段名，filters 由调用方传空处理）。
     pub filter_fields: Vec<String>,
+    /// v337:有 h="1" 隐藏项的字段 -> 可见值列表(sharedItems 字符串形式)
+    pub visible_filters: std::collections::HashMap<String, Vec<String>>,
+    /// v354: 分组页字段筛选 (字段名, base 列下标, groupBy, 起始年, 允许的 groupItems 下标)
+    pub grouped_page_filters: Vec<(String, usize, String, i32, Vec<usize>)>,
+    /// v340 C2: 重算前需补进源数据的日期派生列(目前仅 years)
+    pub derived_cols: Vec<crate::ooxml::pivot_date_group::DerivedDateCol>,
+    /// v342: 折叠截断掉的列字段层数
+    pub header_layers_extra: u32,
+    pub group_item_labels: std::collections::HashMap<String, Vec<String>>,
+    /// v342: 值字段格式码(按 dataFields 顺序)
+    pub value_num_fmts: Vec<Option<String>>,
+    /// v342: 行字段格式码(字段名 -> 格式码)
+    pub row_field_num_fmts: std::collections::HashMap<String, String>,
+    /// v342: 表头角标文案
+    pub row_header_caption: Option<String>,
+    pub col_header_caption: Option<String>,
+    /// v356: location@firstHeaderRow(缺省 None 按 1 处理)
+    pub first_header_row: Option<u32>,
+    /// v356: dataCaption(值标题文案)
+    pub data_caption: Option<String>,
+    /// v357: grandTotalCaption(总计标题文案)
+    pub grand_total_caption: Option<String>,
+    /// v358: 收起且仍显示的列字段名
+    pub collapsed_col_fields: Vec<String>,
+    /// v360: 截断前完整列字段(无截断为空)
+    pub col_fields_full: Vec<String>,
+    /// v360: 全部项收起的分组字段名
+    pub collapsed_fields: Vec<String>,
+    /// v346: pivotCacheDefinition 的 recordCount(用于补回源区域尾部的空白记录)
+    pub cache_record_count: Option<u32>,
+    /// v350: 日期字段名(缓存 containsDate=1)
+    pub date_fields: Vec<String>,
+    /// v352: 排序声明 (字段名, 是否升序),目前只含 descending 的行/列字段
+    pub sort: Vec<(String, bool)>,
+}
+
+/// v342: 读根元素的 rowHeaderCaption / colHeaderCaption(缺省 None)。
+pub fn parse_pivot_header_captions(xml: &str) -> (Option<String>, Option<String>) {
+    let Some(pos) = xml.find("<pivotTableDefinition") else { return (None, None) };
+    let tail = &xml[pos..];
+    let Some(end) = tail.find('>') else { return (None, None) };
+    let tag = &tail[..end];
+    let attr = |name: &str| -> Option<String> {
+        let key = format!(" {}=\"", name);
+        let i = tag.find(&key)? + key.len();
+        let v = &tag[i..];
+        let v = &v[..v.find('"')?];
+        let v = v.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+        if v.is_empty() { None } else { Some(v) }
+    };
+    (attr("rowHeaderCaption"), attr("colHeaderCaption"))
+}
+
+/// v342: 读 pivotTable.xml 的数字格式 id。返回 (pivotField 按下标的 numFmtId, dataField 按顺序的 numFmtId,缺省 0)。
+pub fn parse_pivot_num_fmt_ids(xml: &str) -> (Vec<Option<u32>>, Vec<u32>) {
+    fn tag_attr(tag: &str, name: &str) -> Option<String> {
+        let key = format!(" {}=\"", name);
+        let i = tag.find(&key)? + key.len();
+        let v = &tag[i..];
+        Some(v[..v.find('"')?].to_string())
+    }
+    let mut pf: Vec<Option<u32>> = Vec::new();
+    if let Some(s) = xml.find("<pivotFields") {
+        let e = xml[s..].find("</pivotFields>").map(|x| s + x).unwrap_or(xml.len());
+        let sec = &xml[s..e];
+        let mut pos = 0usize;
+        while let Some(i) = sec[pos..].find("<pivotField") {
+            let st = pos + i;
+            let after = sec[st + "<pivotField".len()..].chars().next().unwrap_or('>');
+            pos = st + "<pivotField".len();
+            if !(after == ' ' || after == '/' || after == '>') { continue; }
+            let end = sec[st..].find('>').map(|x| st + x).unwrap_or(sec.len());
+            let tag = &sec[st..end];
+            pf.push(tag_attr(tag, "numFmtId").and_then(|v| v.parse::<u32>().ok()));
+        }
+    }
+    let mut df: Vec<u32> = Vec::new();
+    if let Some(s) = xml.find("<dataFields") {
+        let e = xml[s..].find("</dataFields>").map(|x| s + x).unwrap_or(xml.len());
+        let sec = &xml[s..e];
+        let mut pos = 0usize;
+        while let Some(i) = sec[pos..].find("<dataField ") {
+            let st = pos + i;
+            pos = st + "<dataField ".len();
+            let end = sec[st..].find('>').map(|x| st + x).unwrap_or(sec.len());
+            let tag = &sec[st..end];
+            df.push(tag_attr(tag, "numFmtId").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0));
+        }
+    }
+    (pf, df)
 }
 
 /// 从 pivotTable.xml 读取透视表名称与样式名。
@@ -199,6 +436,30 @@ pub fn parse_pivot_table_info(xml: &str) -> (Option<String>, Option<String>) {
         }
     }
     (table_name, style_name)
+}
+
+/// v352: 返回 sortType="descending" 的 pivotField 下标(按 pivotField 出现顺序)。
+pub fn parse_pivot_sort_desc_indices(xml: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut idx = 0usize;
+    let mut rest = xml;
+    while let Some(i) = rest.find("<pivotField ") {
+        let tail = &rest[i..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        let tag = &tail[..end];
+        // 带 autoSortScope 的是"按值排序"(依据某个值字段),不是按标签,这里不处理
+        let self_closed = tag.ends_with('/');
+        let has_auto = !self_closed && {
+            let body_end = tail.find("</pivotField>").unwrap_or(tail.len());
+            tail[..body_end].contains("<autoSortScope")
+        };
+        if tag.contains("sortType=\"descending\"") && !has_auto {
+            out.push(idx);
+        }
+        idx += 1;
+        rest = &tail[end..];
+    }
+    out
 }
 
 pub fn extract_pivot_config(xml: &str, field_names: &[String]) -> Option<PivotConfigExtract> {
@@ -288,7 +549,14 @@ pub fn extract_pivot_config(xml: &str, field_names: &[String]) -> Option<PivotCo
         return None;
     }
 
-    Some(PivotConfigExtract { row_fields, col_fields, value_fields, filter_fields })
+    // v352: pivotField sortType="descending" -> (字段名, false);仅行/列字段生效
+    let sort: Vec<(String, bool)> = parse_pivot_sort_desc_indices(xml)
+        .into_iter()
+        .filter_map(|i| field_names.get(i).cloned())
+        .filter(|n| row_fields.contains(n) || col_fields.contains(n))
+        .map(|n| (n, false))
+        .collect();
+    Some(PivotConfigExtract { row_fields, col_fields, value_fields, filter_fields, visible_filters: Default::default(), grouped_page_filters: Vec::new(), derived_cols: Vec::new(), header_layers_extra: 0, value_num_fmts: Vec::new(), row_field_num_fmts: Default::default(), row_header_caption: None, col_header_caption: None, data_caption: None, grand_total_caption: None, collapsed_col_fields: Vec::new(), col_fields_full: Vec::new(), collapsed_fields: Vec::new(), first_header_row: None, cache_record_count: None, date_fields: Vec::new(), group_item_labels: Default::default(), sort })
 }
 
 /// 由 (compact, outline) 属性判定布局;字段级优先于根属性;未显式声明返回 None(保持默认 Outline)。
@@ -297,7 +565,12 @@ fn layout_from_attrs(
     root: &(String, String),
 ) -> Option<roe_model::calc::PivotLayoutMode> {
     use roe_model::calc::PivotLayoutMode as M;
-    let (lc, lo) = fld.unwrap_or_else(|| root.clone());
+    let (lc, mut lo) = fld.unwrap_or_else(|| root.clone());
+    // v336 ROOT-142f: 字段写了 compact 却没写 outline 时,outline 继承根标签
+    // (写出器的 Tabular 根标签无 outline,Excel 大纲样本根标签 outline="1",两者字段级写法相同)
+    if !lc.is_empty() && lo.is_empty() {
+        lo = root.1.clone();
+    }
     if lc == "0" {
         Some(if lo == "1" { M::Outline } else { M::Tabular })
     } else if lc == "1" || (lc.is_empty() && lo == "1") {
@@ -631,6 +904,10 @@ pub fn parse_pivot_table(xml: &str, field_names: &[String], cache_fields: &[Vec<
         })
         .collect();
 
+    // v339: 只有 1 个值字段时 dataOnRows="1" 没有意义(LibreOffice 等生成的文件常带此属性;
+    // 写出端 xlsx_pivot_writer 也只在多值字段时才写)。不忽略的话会在数据区第一行多排一行值字段名。
+    let data_on_rows = data_on_rows && value_fields.len() > 1;
+
     let filter_row_count = filter_fields.len() as u32;
     // ROOT-061: "值"标题行只在存在 col_field_names 时才需要（多值字段横向展开在列头里）。
     // 无 col_fields、仅 value_fields.len()>1 的场景（如 1row2col，无列字段）不应多出这一行，
@@ -674,9 +951,187 @@ pub fn parse_pivot_table(xml: &str, field_names: &[String], cache_fields: &[Vec<
     Some(meta)
 }
 
+/// v339: 缓存 sharedItems 里的日期项是 ISO 文本(2016-01-06T00:00:00),而重算路径的行键是
+/// Excel 序列号文本(42375,日期列以 f64 进 DataFrame)。白名单要与路径键同口径,故在此转换。
+/// 只转换形如 YYYY-MM-DDTHH:MM:SS 的值,其余原样返回;整数天去掉 ".0",带时间保留小数。
+/// 仅用于白名单,不改共用的 cache_fields,避免影响静态快照路径的标签。
+fn iso_date_to_serial_text(v: &str) -> String {
+    let b = v.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return v.to_string();
+    }
+    let num = |a: usize, z: usize| v.get(a..z).and_then(|x| x.parse::<i64>().ok());
+    let (Some(y), Some(m), Some(d), Some(hh), Some(mi), Some(ss)) =
+        (num(0, 4), num(5, 7), num(8, 10), num(11, 13), num(14, 16), num(17, 19)) else { return v.to_string() };
+    // civil -> 1970 起天数(Howard Hinnant 算法),再 +25569 得 1900 系统序列号
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468 + 25569;
+    let secs = hh * 3600 + mi * 60 + ss;
+    if secs == 0 {
+        format!("{}", days)
+    } else {
+        format!("{}", days as f64 + secs as f64 / 86400.0)
+    }
+}
+
+/// v339 C1: 返回缓存定义里带 <groupItems> 的字段名(日期/数值分组字段)。
+/// 这类字段在 pivotField/items 里的 x 指向 groupItems 下标而不是 sharedItems 下标,
+/// 分组(C2)未实现前,不能按 sharedItems 套用 h="1" 隐藏项。
+pub fn parse_cache_grouped_field_names(xml: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut cur_name: Option<String> = None;
+    let mut grouped = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                match e.name().as_ref() {
+                    b"cacheField" => {
+                        cur_name = Some(e.attributes()
+                            .filter_map(|a| a.ok())
+                            .find(|a| a.key.as_ref() == b"name")
+                            .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+                            .unwrap_or_default());
+                        grouped = false;
+                    }
+                    b"groupItems" if cur_name.is_some() => { grouped = true; }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == b"cacheField" {
+                    if grouped {
+                        if let Some(n) = cur_name.take() { out.push(n); }
+                    }
+                    cur_name = None;
+                    grouped = false;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// v337 任务A:读取 pivotField/items 里带 h="1" 的隐藏项,返回 字段名 -> 可见值列表。
+/// 只收录至少有一个隐藏项的字段;t="default" 小计占位不算数据项。
+/// 值取自 cache_fields(sharedItems 字符串,<m/> 为空串)。
+pub fn extract_pivot_visible_filters(
+    xml: &str,
+    field_names: &[String],
+    cache_fields: &[Vec<String>],
+) -> std::collections::HashMap<String, Vec<String>> {
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut in_pivot_fields = false;
+    let mut field_idx: usize = 0;
+    let mut in_field_items = false;
+    let mut visible: Vec<String> = Vec::new();
+    let mut any_hidden = false;
+
+    // 自闭合 <pivotField/> 没有 End 事件,需立即收尾
+    let finish = |idx: usize, visible: &mut Vec<String>, any_hidden: &mut bool,
+                  out: &mut std::collections::HashMap<String, Vec<String>>| {
+        if *any_hidden {
+            if let Some(name) = field_names.get(idx) {
+                out.insert(name.clone(), std::mem::take(visible));
+            }
+        }
+        visible.clear();
+        *any_hidden = false;
+    };
+
+    loop {
+        let ev = reader.read_event();
+        let is_empty_ev = matches!(ev, Ok(Event::Empty(_)));
+        match ev {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = e.name().as_ref().to_vec();
+                let attrs: Vec<_> = e.attributes().filter_map(|a| a.ok()).collect();
+                let get = |k: &[u8]| -> String {
+                    attrs.iter().find(|a| a.key.as_ref() == k)
+                        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+                        .unwrap_or_default()
+                };
+                match name.as_slice() {
+                    b"pivotFields" => { in_pivot_fields = true; field_idx = 0; }
+                    b"pivotField" if in_pivot_fields => {
+                        visible.clear();
+                        any_hidden = false;
+                        if is_empty_ev {
+                            // 自闭合 <pivotField/> 没有 End 事件,立即收尾(ROOT-064 同类)
+                            field_idx += 1;
+                        }
+                    }
+                    b"items" if in_pivot_fields => { in_field_items = true; }
+                    b"item" if in_field_items => {
+                        if get(b"t").is_empty() {
+                            if let Ok(x) = get(b"x").parse::<usize>() {
+                                if get(b"h") == "1" {
+                                    any_hidden = true;
+                                } else if let Some(v) = cache_fields.get(field_idx).and_then(|c| c.get(x)) {
+                                    visible.push(iso_date_to_serial_text(v));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => {
+                match e.name().as_ref() {
+                    b"items" => { in_field_items = false; }
+                    b"pivotField" if in_pivot_fields => {
+                        finish(field_idx, &mut visible, &mut any_hidden, &mut out);
+                        field_idx += 1;
+                    }
+                    b"pivotFields" => { in_pivot_fields = false; }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v337_hidden_items_visible_filters() {
+        let xml = r#"<?xml version="1.0"?>
+<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<pivotFields count="4">
+<pivotField axis="axisRow" showAll="0"><items count="4"><item x="2"/><item x="1"/><item h="1" x="0"/><item t="default"/></items></pivotField>
+<pivotField dataField="1" showAll="0"/>
+<pivotField axis="axisPage" showAll="0"><items count="3"><item h="1" x="1"/><item x="0"/><item t="default"/></items></pivotField>
+<pivotField axis="axisRow" showAll="0"><items count="3"><item x="0"/><item x="1"/><item t="default"/></items></pivotField>
+</pivotFields>
+</pivotTableDefinition>"#;
+        let names: Vec<String> = ["company", "amount", "flag", "region"].iter().map(|s| s.to_string()).collect();
+        let cache: Vec<Vec<String>> = vec![
+            vec!["".into(), "First".into(), "Second".into()],
+            vec![],
+            vec!["1".into(), "0".into()],
+            vec!["N".into(), "S".into()],
+        ];
+        let m = extract_pivot_visible_filters(xml, &names, &cache);
+        assert_eq!(m.get("company"), Some(&vec!["Second".to_string(), "First".to_string()]));
+        assert_eq!(m.get("flag"), Some(&vec!["1".to_string()]));
+        assert!(!m.contains_key("region"), "没有隐藏项的字段不应出现");
+        assert_eq!(m.len(), 2);
+    }
 
     #[test]
     fn test_parse_cache_definition() {
@@ -832,5 +1287,124 @@ mod subtotal_top_tests {
     fn subtotal_top_ignores_non_axis_field() {
         let xml = r#"<pivotTableDefinition><pivotFields count="2"><pivotField dataField="1" subtotalTop="0"/><pivotField axis="axisRow"/></pivotFields></pivotTableDefinition>"#;
         assert!(!parse_pivot_subtotals_bottom(xml));
+    }
+}
+
+#[cfg(test)]
+mod v336_subtotal_flag_tests {
+    use super::parse_pivot_subtotal_flags;
+
+    #[test]
+    fn v336_subtotal_flags_all_default_subtotal_zero() {
+        // 样本 7:行、列轴字段全部 defaultSubtotal="0"
+        let xml = r#"<pivotFields count="5"><pivotField axis="axisRow" compact="0" showAll="0" defaultSubtotal="0"><items count="4"><item x="0"/></items></pivotField><pivotField axis="axisRow" compact="0" showAll="0" defaultSubtotal="0"><items count="2"><item x="0"/></items></pivotField><pivotField axis="axisCol" compact="0" showAll="0" defaultSubtotal="0"><items count="3"><item x="0"/></items></pivotField><pivotField dataField="1" compact="0" showAll="0" defaultSubtotal="0"/><pivotField axis="axisCol" compact="0" showAll="0" defaultSubtotal="0"><items count="4"><item x="3"/></items></pivotField></pivotFields>"#;
+        assert_eq!(parse_pivot_subtotal_flags(xml), (false, false));
+    }
+
+    #[test]
+    fn v336_subtotal_flags_default_on() {
+        // 样本 5:带 t="default",无 defaultSubtotal 属性 => 开;无列轴字段 => 开
+        let xml = r#"<pivotFields count="4"><pivotField axis="axisRow" compact="0" showAll="0"><items count="5"><item x="0"/><item t="default"/></items></pivotField><pivotField axis="axisRow" compact="0" showAll="0"><items count="3"><item x="0"/><item t="default"/></items></pivotField><pivotField dataField="1" compact="0" showAll="0"/><pivotField dataField="1" compact="0" showAll="0"/></pivotFields>"#;
+        assert_eq!(parse_pivot_subtotal_flags(xml), (true, true));
+        // 混合:只有部分字段关 => 仍为开
+        let mixed = r#"<pivotField axis="axisRow" defaultSubtotal="0"></pivotField><pivotField axis="axisRow"></pivotField>"#;
+        assert_eq!(parse_pivot_subtotal_flags(mixed), (true, true));
+    }
+}
+
+#[cfg(test)]
+mod v336_layout_default_tests {
+    use super::parse_pivot_layout;
+    use roe_model::calc::PivotLayoutMode as M;
+
+    /// v336 ROOT-142f: pivotField 只写 compact="0"、不写 outline,根标签 outline="1" 时应判为大纲。
+    #[test]
+    fn v336_field_outline_defaults_true() {
+        let xml = r#"<pivotTableDefinition compact="0" outline="1"><pivotFields count="1"><pivotField axis="axisRow" compact="0" showAll="0"/></pivotFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_layout(xml), Some(M::Outline));
+    }
+
+    /// 根标签无 outline、字段只写 compact="0"(写出器的 Tabular 写法)读回表格
+    #[test]
+    fn v336_field_outline_inherits_root_tabular() {
+        let xml = r#"<pivotTableDefinition compact="0"><pivotFields count="1"><pivotField axis="axisRow" compact="0" showAll="0"/></pivotFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_layout(xml), Some(M::Tabular));
+    }
+
+    /// 字段显式 outline="0" 仍为表格
+    #[test]
+    fn v336_field_outline_explicit_zero_is_tabular() {
+        let xml = r#"<pivotTableDefinition compact="0" outline="1"><pivotFields count="1"><pivotField axis="axisRow" compact="0" outline="0"/></pivotFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_layout(xml), Some(M::Tabular));
+    }
+}
+
+#[cfg(test)]
+mod v336_fill_down_tests {
+    use super::parse_pivot_fill_down_labels;
+
+    /// v336 ROOT-142g: 所有行轴字段都带 fillDownLabels="1" 才算开启重复项目标签
+    #[test]
+    fn v336_fill_down_all_row_fields() {
+        let xml = r#"<pivotFields count="3"><pivotField axis="axisRow"><extLst><ext><x14:pivotField fillDownLabels="1"/></ext></extLst></pivotField><pivotField axis="axisRow"><extLst><ext><x14:pivotField fillDownLabels="1"/></ext></extLst></pivotField><pivotField dataField="1"/></pivotFields>"#;
+        assert!(parse_pivot_fill_down_labels(xml));
+        let partial = r#"<pivotFields count="2"><pivotField axis="axisRow"><extLst><ext><x14:pivotField fillDownLabels="1"/></ext></extLst></pivotField><pivotField axis="axisRow"/></pivotFields>"#;
+        assert!(!parse_pivot_fill_down_labels(partial));
+        assert!(!parse_pivot_fill_down_labels(r#"<pivotFields count="1"><pivotField axis="axisRow"/></pivotFields>"#));
+    }
+}
+
+#[cfg(test)]
+mod v351_row_sub_mask_tests {
+    use super::*;
+
+    #[test]
+    fn v351_row_sub_mask_outer_off_inner_default() {
+        // string_field_filter 的结构:行字段 [0,2],字段 0 defaultSubtotal=0,字段 2 缺省(开)
+        let xml = r#"<pivotTableDefinition><pivotFields count="3"><pivotField axis="axisRow" defaultSubtotal="0"><items count="1"><item x="0"/></items></pivotField><pivotField dataField="1"/><pivotField axis="axisRow"><items count="3"><item x="1"/><item x="0"/><item t="default"/></items></pivotField></pivotFields><rowFields count="2"><field x="0"/><field x="2"/></rowFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_row_subtotal_off_mask(xml), 0b01, "第 0 层关,第 1 层开");
+    }
+
+    #[test]
+    fn v351_row_sub_mask_follows_row_fields_order() {
+        // Pivot2_Row 的结构:行字段 [1,0],字段 1 关 => 显示第 0 层关
+        let xml = r#"<pivotTableDefinition><pivotFields count="3"><pivotField axis="axisRow"><items count="1"><item t="default"/></items></pivotField><pivotField axis="axisRow" defaultSubtotal="0"><items count="1"><item x="0"/></items></pivotField><pivotField dataField="1"/></pivotFields><rowFields count="2"><field x="1"/><field x="0"/></rowFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_row_subtotal_off_mask(xml), 0b01);
+    }
+
+    #[test]
+    fn v351_row_sub_mask_all_default_and_data_placeholder() {
+        let xml = r#"<pivotTableDefinition><pivotFields count="2"><pivotField axis="axisRow"/><pivotField axis="axisRow" defaultSubtotal="0"/></pivotFields><rowFields count="3"><field x="0"/><field x="-2"/><field x="1"/></rowFields></pivotTableDefinition>"#;
+        // x=-2 不占层:字段 1 是第 1 层
+        assert_eq!(parse_pivot_row_subtotal_off_mask(xml), 0b10);
+        let none = r#"<pivotTableDefinition><pivotFields count="2"><pivotField axis="axisRow"/><pivotField axis="axisRow"/></pivotFields><rowFields count="2"><field x="0"/><field x="1"/></rowFields></pivotTableDefinition>"#;
+        assert_eq!(parse_pivot_row_subtotal_off_mask(none), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod v352_sort_tests {
+    use super::*;
+
+    #[test]
+    fn v352_sort_desc_indices() {
+        let xml = r#"<pivotFields count="3"><pivotField axis="axisRow" showAll="0"/><pivotField axis="axisRow" sortType="descending" showAll="0"/><pivotField sortType="ascending"/></pivotFields>"#;
+        assert_eq!(parse_pivot_sort_desc_indices(xml), vec![1]);
+        assert!(parse_pivot_sort_desc_indices("<x/>").is_empty());
+    }
+
+    #[test]
+    fn v352_sort_skips_value_sort() {
+        let xml = r#"<pivotFields count="2"><pivotField axis="axisRow" sortType="descending"><items count="1"><item t="default"/></items><autoSortScope><pivotArea/></autoSortScope></pivotField><pivotField axis="axisRow" sortType="descending"><items count="1"><item t="default"/></items></pivotField></pivotFields>"#;
+        assert_eq!(parse_pivot_sort_desc_indices(xml), vec![1]);
+    }
+
+    #[test]
+    fn v352_extract_config_sort_list() {
+        let xml = r#"<pivotTableDefinition><pivotFields count="2"><pivotField axis="axisRow" showAll="0"/><pivotField axis="axisRow" sortType="descending" showAll="0"/></pivotFields><rowFields count="2"><field x="0"/><field x="1"/></rowFields></pivotTableDefinition>"#;
+        let names = vec!["A".to_string(), "B".to_string()];
+        let cfg = extract_pivot_config(xml, &names).unwrap();
+        assert_eq!(cfg.sort, vec![("B".to_string(), false)]);
     }
 }

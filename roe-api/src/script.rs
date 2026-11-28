@@ -131,7 +131,7 @@ pub fn execute_script_impl(
         let inner_result = match &mut entry.doc {
         RoeDocument::Calc(wb) => {
             let mut ds = handle::take_datasets(handle);
-            let ds_r = engine.run_calc_ds(script, wb, &mut ds);
+            let ds_r = engine.run_calc_ds_media(script, wb, &mut ds, media_source);
             handle::put_datasets(handle, ds);
             ds_r.map(|(mut dirty_cells, ret)| {
                 // P0-b 修复:发生过行列结构编辑时,DAG(按位置存)已错位,
@@ -171,6 +171,10 @@ pub fn execute_script_impl(
                 // 前统一触发一次重算）。calc_engine 惰性创建，跨多次脚本
                 // 执行复用同一个 FormulaDAG，避免每次都重建整张依赖图。
                 let engine_ref = calc_engine_slot.get_or_insert_with(roe_calc::CalcEngine::new);
+                // clear_range 清空的区间:只通知图中已有节点(不新建),让引用它们的公式重算
+                for (sh, cr1, cc1, cr2, cc2) in roe_script::calc_api::take_cleared_ranges() {
+                    engine_ref.notify_range_cleared(sh as u32, cr1, cc1, cr2, cc2);
+                }
                 engine_ref.recalc_and_apply(wb, &dirty_cells);
 
                 (dirty_pages, regions, false, ret)
@@ -1222,49 +1226,6 @@ pub extern "C" fn roe_df_register_file(handle: u64, path: *const c_char, kind: *
     })())
 }
 
-/// 前台手动加载 parquet 文件/目录(含 Hive LOCATION 的 file: 前缀)为命名数据集。
-/// 路径由用户在前台选择,不经脚本、不暴露给 agent。一期物化为 DataFrame 存入句柄的数据集容器。
-/// 返回 JSON(经 query_result_json),需 roe_free_string 释放。
-#[no_mangle]
-pub extern "C" fn roe_df_open_parquet(handle: u64, path: *const c_char, name: *const c_char) -> *mut c_char {
-    let get = |p: *const c_char| -> Result<String, String> {
-        if p.is_null() { return Err("null arg".to_string()); }
-        unsafe { CStr::from_ptr(p) }.to_str().map(|s| s.to_string()).map_err(|e| format!("invalid utf8: {e}"))
-    };
-    let (path, name) = match (get(path), get(name)) {
-        (Ok(p), Ok(n)) => (p, n),
-        (Err(e), _) | (_, Err(e)) => { set_last_error(e.clone()); return query_result_json(Err(e)); }
-    };
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return query_result_json(Err("数据集名称不能为空".to_string()));
-    }
-    let is_calc = handle::with_entry(handle, |en| matches!(en.doc, RoeDocument::Calc(_)));
-    match is_calc {
-        None => return query_result_json(Err(format!("invalid handle {handle}"))),
-        Some(false) => return query_result_json(Err("仅支持 Calc 文档".to_string())),
-        Some(true) => {}
-    }
-    let lf = match roe_polars_bridge::scan_parquet_dir(&path) {
-        Ok(lf) => lf,
-        Err(e) => { let m = format!("{e}"); set_last_error(m.clone()); return query_result_json(Err(m)); }
-    };
-    let cols: Vec<String> = match lf.clone().collect_schema() {
-        Ok(s) => s.iter_names().map(|n| n.to_string()).collect(),
-        Err(e) => { let m = format!("{e}"); set_last_error(m.clone()); return query_result_json(Err(m)); }
-    };
-    let rows = match roe_polars_bridge::lazy_row_count(lf.clone()) {
-        Ok(n) => n,
-        Err(e) => { let m = format!("{e}"); set_last_error(m.clone()); return query_result_json(Err(m)); }
-    };
-    let info = serde_json::json!({ "name": name, "rows": rows, "cols": cols });
-    let mut ds = handle::take_datasets(handle);
-    ds.insert(name, roe_script::calc_df_api::Dataset::Lazy(lf));
-    handle::put_datasets(handle, ds);
-    clear_last_error();
-    query_result_json(Ok(info))
-}
-
 #[cfg(test)]
 mod df_open_tests {
     use super::*;
@@ -1284,10 +1245,10 @@ mod df_open_tests {
         let pv = take(roe_df_preview_file(ps.as_ptr(), kind.as_ptr(), opts.as_ptr()));
         println!("preview => {pv}");
         assert_eq!(pv["ok"], true, "{pv}");
-        assert!(pv["value"].get("rows").is_none(), "csv 预览不应给总行数: {pv}");
-        assert_eq!(pv["value"]["preview_only"], true, "{pv}");
+        // 383cd5b 起 CSV 预览改走 IPC 缓存 + lazy_overview:给总行数,列类型为推断类型
+        assert_eq!(pv["value"]["rows"], 3, "{pv}");
         assert_eq!(pv["value"]["cols"], 2, "{pv}");
-        assert_eq!(pv["value"]["columns"][0]["dtype"], "String", "{pv}");
+        assert_eq!(pv["value"]["columns"][0]["dtype"], "i64", "{pv}");
         assert_eq!(pv["value"]["head"]["rows"].as_array().unwrap().len(), 2, "{pv}");
         // 预览不落 IPC 缓存:预览前后缓存目录的 .arrow 数量不变(此时尚未 register)
         let arrow_count = || std::fs::read_dir(roe_script::calc_df_api::csv_cache_dir())
@@ -1322,24 +1283,25 @@ mod df_open_tests {
     }
 
     #[test]
-    fn open_parquet_then_readonly_page() {
-        let home = match std::env::var("HOME") { Ok(h) => h, Err(_) => return };
-        let dir = format!("{home}/smalldata-lab/hive-warehouse/polars_test.db/t_pq");
-        if !std::path::Path::new(&dir).exists() { return; }
+    fn readonly_env_cannot_write_or_load() {
         let h = crate::document::new_document_impl(2);
         assert!(h != 0);
-        let p = std::ffi::CString::new(format!("file:{dir}")).unwrap();
-        let n = std::ffi::CString::new("t").unwrap();
-        let r = roe_df_open_parquet(h, p.as_ptr(), n.as_ptr());
-        let out = unsafe { CStr::from_ptr(r) }.to_str().unwrap().to_string();
-        roe_free_string(r);
-        println!("open => {out}");
+        let dir = std::env::temp_dir().join(format!("roe_ro_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("t.csv");
+        std::fs::write(&csv, "id,name\n1,alpha\n2,beta\n").unwrap();
+        // 写路径:加载 csv 并存为数据集 t
+        let setup = format!(
+            r#"let r = df_load_csv("{}", ",", true); if r != "ok" {{ throw r; }} df_save_as("t")"#,
+            csv.to_string_lossy()
+        );
+        execute_script_impl(h, &setup, None).unwrap().unwrap();
         // 只读路径取回用户加载的数据集并分页
         let v = readonly_query_script_impl(h, r#"df_use("t"); df_page(0, 5)"#).unwrap().unwrap();
-        println!("page => {v}");
         assert!(v.to_string().contains("alpha"), "{v}");
         // 被禁函数返回 err / -1
-        let v2 = readonly_query_script_impl(h, r#"df_load_parquet_dir("/tmp")"#).unwrap().unwrap();
+        let v2 = readonly_query_script_impl(h, r#"df_load_csv("/tmp", ",", true)"#).unwrap().unwrap();
         assert!(v2.to_string().contains("err:"), "{v2}");
         let v3 = readonly_query_script_impl(h, r#"df_to_sheet("x")"#).unwrap().unwrap();
         assert_eq!(v3, serde_json::json!(-1), "{v3}");
@@ -1349,13 +1311,9 @@ mod df_open_tests {
         let v5 = readonly_query_script_impl(h, r#"df_list_datasets()"#).unwrap().unwrap();
         let v5s = v5.as_str().unwrap_or("");
         assert!(v5s.contains("\"name\":\"t\"") && !v5s.contains("evil"), "{v5}");
-        // 不存在的路径:返回错误且不 panic
-        let bp = std::ffi::CString::new("/nonexistent_dir_xyz").unwrap();
-        let r2 = roe_df_open_parquet(h, bp.as_ptr(), n.as_ptr());
-        let out2 = unsafe { CStr::from_ptr(r2) }.to_str().unwrap().to_string();
-        roe_free_string(r2);
-        println!("bad => {out2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
+
 }
 
 // ── P0 复现测试(GridCraft 吸收调研 v271):断言"正确行为",失败 = 对应 P0 成立 ──

@@ -726,7 +726,7 @@ mod tests {
         // runs，全 clean（无 table/section/frame/shape/chart），高 run
         // 密度样本，主要验证大量 run 拼接场景。
         run_real_file_roundtrip_odt(
-            "/home/yong/Projects/roe/test_samples/curated/odt/small__sw_uitest_data__tdf142847.fodt",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/odt/small__sw_uitest_data__tdf142847.fodt"),
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
         // （writer 有真实实现，本测试验证 cell 内 paragraph 内容可
         // roundtrip，不验证 col_widths，因 parser 已知固定回填 60.0）。
         run_real_file_roundtrip_odt(
-            "/home/yong/Projects/roe/test_samples/curated/odt/supp_qa_core_unocore_data__tdf119081.odt",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/odt/supp_qa_core_unocore_data__tdf119081.odt"),
         );
     }
 }

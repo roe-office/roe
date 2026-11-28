@@ -6,18 +6,25 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = &args[1];
     let output_dir = args.get(2).map(|s| s.as_str()).unwrap_or("/tmp");
-    let wb = open_calc(path).expect("open failed");
+    let mut wb = open_calc(path).expect("open failed");
+    let pidx: Vec<usize> = wb.sheets.iter().enumerate().filter(|(_, s)| s.pivot.is_some()).map(|(i, _)| i).collect();
+    for i in pidx { println!("refresh sheet {} => {:?}", i, roe_polars_bridge::refresh_pivot_in_place(&mut wb, i).map(|_| "OK")); }
     let filename = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
+    // v319: 把源 xlsx 复制到输出目录,方便和渲染图对比
+    let _ = std::fs::create_dir_all(output_dir);
+    if let Some(fname) = Path::new(path).file_name() {
+        let _ = std::fs::copy(path, Path::new(output_dir).join(fname));
+    }
     println!("sheet count: {}", wb.sheets.len());
     let max_cols = 20u32;
     let max_rows = 50u32;
     for i in 0..wb.sheets.len() {
         let sheet_name = wb.sheets[i].name.clone();
-        // ROOT-078验证：显式注入CachedEvaluator，走evaluator分支
         let evaluator = Box::new(roe_calc::CachedEvaluator::new(&wb));
         let mut renderer = roe_core::tile::CalcTileRenderer::new(&wb)
             .with_formula_evaluator(evaluator);
         renderer.sheet_idx = i;
+        // v122: 迁移至 render_viewport_into（roe-ext_progress_v114第二步）
         let sheet = &wb.sheets[i];
         let cfg = &renderer.config;
         let vw = col_x_px(sheet, max_cols, cfg) as u32 + 1;

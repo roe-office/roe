@@ -67,6 +67,8 @@ impl<'a, 'b> skrifa::outline::OutlinePen for ImpressPen<'a, 'b> {
     }
 }
 
+mod formula_draw;
+
 /// 渲染一个 GlyphRun：遍历其中所有 glyph，逐个用 skrifa 取轮廓并 blit。
 fn render_glyph_run_impress(
     glyph_run: &parley::GlyphRun<'_, ImpressBrush>,
@@ -336,6 +338,7 @@ impl SlideRenderer {
         line_height: f32,
         alignment: Option<roe_model::style::Alignment>,
         para_text_w: f32,
+        formula_boxes: &[(usize, usize, f32, f32, f32, f32)],
     ) -> parley::Layout<ImpressBrush> {
         let default_color = run_colors.first().copied().unwrap_or((20, 20, 20));
         let default_brush = ImpressBrush { color: [default_color.0, default_color.1, default_color.2, 255], deco: 0, hl: [0, 0, 0, 0] };
@@ -367,6 +370,18 @@ impl SlideRenderer {
             if run_italics[i] && !contains_cjk(t) {
                 builder.push(StyleProperty::FontStyle(parley::FontStyle::Italic), start..end);
             }
+        }
+
+        // v385: 公式 Run 用 InlineBox 占位(文本已换成同为 3 字节的 U+200B)
+        for &(ri, bstart, bw, bh, bbase, _fsc) in formula_boxes {
+            builder.push_inline_box(parley::InlineBox {
+                id: ri as u64,
+                kind: parley::InlineBoxKind::InFlow,
+                index: bstart,
+                width: bw,
+                height: bh,
+                baseline: Some(bbase),
+            });
         }
 
         let para_align = alignment.map(|align| match align {
@@ -1787,6 +1802,7 @@ impl SlideRenderer {
                 // PROOT-035: tab stop 是整段落的绝对位置语义，累积光标 x
                 // 必须跨 run 传递，每个段落从 0 重新开始（新段落=新行起点）。
                 let mut tab_cur_x = 0.0f32;
+                let mut formula_boxes: Vec<(usize, usize, f32, f32, f32, f32)> = Vec::new();
                 for run in &para.runs {
                     // PROOT-FONTSIZE: run 自身 rPr 内联 sz（run.font_size）
                     // 优先级最高，其次才是 char_style 引用的命名样式，最后
@@ -1804,7 +1820,15 @@ impl SlideRenderer {
                     // PROOT-035: 展开 \t 为动态宽度空格（详见 expand_tabs_to_spaces
                     // 文档注释），预扫描分支同样需要——展开后行数可能变化，
                     // 影响垂直居中的总高度估算，必须和正式绘制分支一致。
-                    let expanded_text = self.expand_tabs_to_spaces(&run.text, fs, scale, &mut tab_cur_x);
+                    let mut expanded_text = self.expand_tabs_to_spaces(&run.text, fs, scale, &mut tab_cur_x);
+                    if let Some(f) = run.formula.as_ref() {
+                        if !f.display_list.items.is_empty() {
+                            let fsc = if f.base_pt > 0.0 { fs * font_scale / f.base_pt } else { scale };
+                            let bstart: usize = run_texts.iter().map(|t| t.len()).sum();
+                            formula_boxes.push((run_texts.len(), bstart, f.width_pt * fsc, (f.height_pt + f.depth_pt) * fsc, f.height_pt * fsc, fsc));
+                            expanded_text = "\u{200B}".to_string();
+                        }
+                    }
                     run_texts.push(expanded_text);
                     // PROOT-FONTSIZE-BR: 纯换行符 run（<a:br> 产生，text=="\n"）
                     // 没有可见字形，不该参与"段内最大字号"比较——它的 font_size
@@ -1841,10 +1865,14 @@ impl SlideRenderer {
                 );
                 probe_builder.push_default(StyleProperty::FontSize(font_size));
                 probe_builder.push_default(parley::LineHeight::Absolute(line_height));
+                for &(ri, bstart, bw, bh, bbase, _f) in &formula_boxes {
+                    probe_builder.push_inline_box(parley::InlineBox { id: ri as u64, kind: parley::InlineBoxKind::InFlow, index: bstart, width: bw, height: bh, baseline: Some(bbase) });
+                }
                 let mut probe_layout: parley::Layout<ImpressBrush> = probe_builder.build(&text);
                 probe_layout.break_all_lines(Some(text_w));
                 let n_lines = probe_layout.lines().count().max(1);
-                total_text_height += line_height * n_lines as f32 + gap_v319h(para.space_after, scale);
+                let para_h = if formula_boxes.is_empty() { line_height * n_lines as f32 } else { probe_layout.height().max(line_height * n_lines as f32) };
+                total_text_height += para_h + gap_v319h(para.space_after, scale);
                 if !paragraphs.iter().next().map(|q| std::ptr::eq(q, para)).unwrap_or(false) { total_text_height += gap_v319h(para.space_before, scale); }
             }
 
@@ -1954,6 +1982,7 @@ impl SlideRenderer {
             // 必须跨 run 传递，每个段落从 0 重新开始（新段落=新行起点）。
             let mut tab_cur_x = 0.0f32;
 
+            let mut formula_boxes: Vec<(usize, usize, f32, f32, f32, f32)> = Vec::new();
             for run in &para.runs {
                 let (fs, color) = {
                     // PROOT-FONTSIZE: 同预扫描逻辑，run.font_size（内联 sz）
@@ -1975,7 +2004,22 @@ impl SlideRenderer {
                 // PROOT-035: 展开 \t 为动态宽度空格（详见 expand_tabs_to_spaces
                 // 文档注释），必须用 run_texts（真正喂给 shaper 的文本）而非
                 // run.text 原文，否则 tofu 依然会出现。
-                let expanded_text = self.expand_tabs_to_spaces(&run.text, fs, scale, &mut tab_cur_x);
+                let src_text: &str = match &run.formula {
+                    Some(f) if !f.display_list.items.is_empty() => "\u{200B}",
+                    Some(f) => f.latex.as_str(),
+                    None => run.text.as_str(),
+                };
+                let expanded_text = self.expand_tabs_to_spaces(src_text, fs, scale, &mut tab_cur_x);
+                if let Some(f) = run.formula.as_ref() {
+                    if !f.display_list.items.is_empty() {
+                        let fsc = if f.base_pt > 0.0 { fs * font_scale / f.base_pt } else { scale };
+                        let bstart: usize = run_texts.iter().map(|t| t.len()).sum();
+                        formula_boxes.push((
+                            run_texts.len(), bstart,
+                            f.width_pt * fsc, (f.height_pt + f.depth_pt) * fsc, f.height_pt * fsc, fsc,
+                        ));
+                    }
+                }
                 run_texts.push(expanded_text);
                 // PROOT-FONTSIZE-BR: 同预扫描逻辑，纯换行符 run 不参与字号比较。
                 if run.text != "\n" {
@@ -2033,6 +2077,32 @@ impl SlideRenderer {
                 let font_size = (if font_size.is_finite() { font_size } else { para_font_size }) * font_scale;
             let line_height = font_size * 1.4 * para.line_height.unwrap_or(1.0);
 
+            // v382: 单公式段落直接矢量绘制公式;混排段落已在上面退回 LaTeX 源码文字
+            if let Some(fi) = formula_draw::single_formula_run(&para.runs) {
+                if let Some(f) = para.runs[fi].formula.as_ref() {
+                    // 缩放 = 渲染时字号 / 烘焙字号;base_pt 未知(0)时按 slide scale 近似
+                    let fscale = if f.base_pt > 0.0 { font_size / f.base_pt } else { scale };
+                    let fw = f.width_pt * fscale;
+                    let ftotal = (f.height_pt + f.depth_pt) * fscale;
+                    if !paragraphs.iter().next().map(|q| std::ptr::eq(q, para)).unwrap_or(false) { cursor_y += gap_v319h(para.space_before, scale); }
+                    // 不换行(wrap=none)时 para_text_w 是极大值,居中/右对齐无意义,按左对齐
+                    let fx = if para_text_w > 1.0e7 { para_text_x } else {
+                        match para.alignment {
+                            Some(roe_model::style::Alignment::Center) => para_text_x + (para_text_w - fw) / 2.0,
+                            Some(roe_model::style::Alignment::Right) => para_text_x + para_text_w - fw,
+                            _ => para_text_x,
+                        }
+                    };
+                    let (cr, cg, cb) = run_colors.get(fi).copied().unwrap_or((20, 20, 20));
+                    formula_draw::draw_formula(
+                        pixmap, transform, &mut self.font_context, &mut self.layout_context,
+                        &f.display_list, fx, cursor_y, fscale, Some([cr, cg, cb, 255]),
+                    );
+                    cursor_y += ftotal.max(line_height) + gap_v319h(para.space_after, scale);
+                    continue;
+                }
+            }
+
             // Parley迁移（任务3）：按 run 构造 range-based styles，取代
             // cosmic-text 的 (文字,Attrs) spans 模式。
             let buf_h = height_limit.map(|hl| (hl - (cursor_y - (y + pad_t))).max(line_height));
@@ -2041,7 +2111,7 @@ impl SlideRenderer {
             let default_color = run_colors.first().copied().unwrap_or((20, 20, 20));
             let layout = self.build_para_layout(
                 &text, &run_texts, &run_colors, &run_bolds, &run_italics, &run_fonts, &run_decos,
-                font_size, line_height, para.alignment, para_text_w,
+                font_size, line_height, para.alignment, para_text_w, &formula_boxes,
             );
 
             if !paragraphs.iter().next().map(|q| std::ptr::eq(q, para)).unwrap_or(false) { cursor_y += gap_v319h(para.space_before, scale); }
@@ -2091,17 +2161,38 @@ impl SlideRenderer {
                 }
             }
 
-            let mut pen = ImpressPen::new(pixmap, transform);
-            for line in layout.lines() {
-                for item in line.items() {
-                    if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                        render_glyph_run_impress(&glyph_run, &mut pen, para_text_x, draw_y);
+            {
+                let mut pen = ImpressPen::new(pixmap, transform);
+                for line in layout.lines() {
+                    for item in line.items() {
+                        if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                            render_glyph_run_impress(&glyph_run, &mut pen, para_text_x, draw_y);
+                        }
+                    }
+                }
+            }
+            // v385: 混排公式按 Parley 排好的 InlineBox 位置矢量绘制
+            if !formula_boxes.is_empty() {
+                for line in layout.lines() {
+                    for item in line.items() {
+                        if let parley::PositionedLayoutItem::InlineBox(pb) = item {
+                            let ri = pb.id as usize;
+                            if let Some(f) = para.runs.get(ri).and_then(|r| r.formula.as_ref()) {
+                                let fsc = formula_boxes.iter().find(|b| b.0 == ri).map(|b| b.5).unwrap_or(scale);
+                                let (cr, cg, cb) = run_colors.get(ri).copied().unwrap_or((20, 20, 20));
+                                formula_draw::draw_formula(
+                                    pixmap, transform, &mut self.font_context, &mut self.layout_context,
+                                    &f.display_list, para_text_x + pb.x, draw_y + pb.y, fsc, Some([cr, cg, cb, 255]),
+                                );
+                            }
+                        }
                     }
                 }
             }
 
             let n_lines = layout.lines().count().max(1);
-            cursor_y += line_height * n_lines as f32 + gap_v319h(para.space_after, scale);
+            let para_h = if formula_boxes.is_empty() { line_height * n_lines as f32 } else { layout.height().max(line_height * n_lines as f32) };
+            cursor_y += para_h + gap_v319h(para.space_after, scale);
         }
     }
 
@@ -5095,7 +5186,7 @@ impl SlideRenderer {
                 };
                 let color = run.color.map(|c| (c.r, c.g, c.b)).unwrap_or((20, 20, 20));
                 let expanded = self.expand_tabs_to_spaces(&run.text, fs, scale, &mut tab_cur_x);
-                run_texts.push(expanded);
+                run_texts.push(if run.formula.as_ref().map_or(false, |f| !f.display_list.items.is_empty()) { "\u{200B}".to_string() } else { expanded });
                 if run.text != "\n" { run_font_sizes.push(fs); }
                 run_colors.push(color);
                 run_bolds.push(run.bold.unwrap_or(false));
@@ -5115,13 +5206,28 @@ impl SlideRenderer {
             let fsz = run_font_sizes.iter().cloned().fold(f32::MIN, f32::max);
             let font_size = (if fsz.is_finite() { fsz } else { para_font_size }) * font_scale;
             let line_height = font_size * 1.4 * para.line_height.unwrap_or(1.0);
+            let mut gboxes: Vec<(usize, usize, f32, f32, f32, f32)> = Vec::new();
+            {
+                let mut off = 0usize;
+                for (ri, run) in para.runs.iter().enumerate() {
+                    let tl = run_texts.get(ri).map(|t| t.len()).unwrap_or(0);
+                    if let Some(f) = run.formula.as_ref() {
+                        if !f.display_list.items.is_empty() {
+                            let rfs = run.font_size.map(|x| x * scale * font_scale).unwrap_or(font_size);
+                            let fsc = if f.base_pt > 0.0 { rfs / f.base_pt } else { scale };
+                            gboxes.push((ri, off, f.width_pt * fsc, (f.height_pt + f.depth_pt) * fsc, f.height_pt * fsc, fsc));
+                        }
+                    }
+                    off += tl;
+                }
+            }
             let layout = self.build_para_layout(
                 &text, &run_texts, &run_colors, &run_bolds, &run_italics, &run_fonts, &run_decos,
-                font_size, line_height, para.alignment, para_text_w,
+                font_size, line_height, para.alignment, para_text_w, &gboxes,
             );
             let n_lines = layout.lines().count().max(1);
             if !out.is_empty() { cursor_y += gap_v319h(para.space_before, scale); }
-            let hh = line_height * n_lines as f32;
+            let hh = if gboxes.is_empty() { line_height * n_lines as f32 } else { layout.height().max(line_height * n_lines as f32) };
             out.push(ParaGeom { layout: Some(layout), x: para_text_x, top: cursor_y, height: hh, text_len: text.len() });
             cursor_y += hh + gap_v319h(para.space_after, scale);
         }
@@ -5409,6 +5515,58 @@ mod caret_tests {
         assert!(t1 > t0 && t2 > t1);
         assert_eq!(r.text_hit_local(&sh, &styles, 20.0, (t2 + b2) / 2.0).unwrap().0, 2);
         assert_eq!(r.text_hit_local(&sh, &styles, 20.0, t1 + 1.0).unwrap(), (1, 0));
+    }
+
+    // v385: 混排公式(文字 + 公式 + 文字)的垂直对齐与折行几何
+    fn mixed_shape(w: f32, anchor: roe_model::impress::TextAnchor) -> Shape {
+        let mut dl = ratex_types::DisplayList::default();
+        dl.items.push(ratex_types::DisplayItem::Rect {
+            x: 0.0, y: 0.0, width: 60.0, height: 30.0,
+            color: ratex_types::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        });
+        let f = roe_model::writer::Formula {
+            width_pt: 60.0, height_pt: 30.0, depth_pt: 10.0, base_pt: 18.0,
+            display_list: dl, ..Default::default()
+        };
+        let runs = vec![
+            Run { text: "前文前文".into(), ..Default::default() },
+            Run { text: "\u{FFFC}".into(), formula: Some(f), ..Default::default() },
+            Run { text: "后文后文".into(), ..Default::default() },
+        ];
+        let mut sh = shape_with(&[]);
+        sh.position = roe_model::common::Transform::from_rect(10.0, 10.0, w, 300.0);
+        sh.content = ShapeContent::Text(vec![Paragraph { runs, ..Default::default() }]);
+        sh.text_body.anchor = anchor;
+        sh
+    }
+
+    #[test]
+    fn mixed_formula_anchor_moves_text_down() {
+        use roe_model::impress::TextAnchor as A;
+        let styles = StyleRegistry::default();
+        let mut r = SlideRenderer::new(960.0, 540.0);
+        let y = |r: &mut SlideRenderer, a: A| {
+            let sh = mixed_shape(600.0, a);
+            r.text_caret_local(&sh, &styles, 0, 0).unwrap().1
+        };
+        let (top, mid, bot) = (y(&mut r, A::Top), y(&mut r, A::Middle), y(&mut r, A::Bottom));
+        assert!(mid > top && bot > mid, "top={top} mid={mid} bot={bot}");
+    }
+
+    #[test]
+    fn mixed_formula_wraps_taller_when_narrow() {
+        use roe_model::impress::TextAnchor as A;
+        let styles = StyleRegistry::default();
+        let mut r = SlideRenderer::new(960.0, 540.0);
+        let wide = mixed_shape(600.0, A::Top);
+        let narrow = mixed_shape(110.0, A::Top);
+        let (_, t_w, b_w) = r.text_caret_local(&wide, &styles, 0, 0).unwrap();
+        // 窄框:段尾光标应落在更靠下的行
+        let end = "前文前文".len() + 3 + "后文后文".len();
+        let (_, t_n_end, _) = r.text_caret_local(&narrow, &styles, 0, end).unwrap();
+        let (_, t_w_end, _) = r.text_caret_local(&wide, &styles, 0, end).unwrap();
+        assert!(b_w > t_w);
+        assert!(t_n_end > t_w_end, "窄框应折行: narrow={t_n_end} wide={t_w_end}");
     }
 }
 

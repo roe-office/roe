@@ -12,7 +12,7 @@ pub enum PivotCellKind {
     CornerLabel,
     ColHeader,
     RowHeader,
-    /// 小计节点的表头文字("X Total")
+    /// 小计节点的表头文字("X 总计")
     Subtotal,
     Data,
     TotalLabel,
@@ -133,6 +133,16 @@ fn walk_row(
         let kind = if node.is_subtotal { PivotCellKind::Subtotal } else { PivotCellKind::RowHeader };
         put(g, r, c, kind, text);
     }
+    // v336 ROOT-142g: 重复所有项目标签——大纲(非紧凑)下把祖先各层标签补写到本行对应列
+    if is_outline && meta.repeat_labels && !compact {
+        for (lvl, seg) in path.iter().enumerate() {
+            if seg.is_empty() { continue; }
+            let col = meta.base_col + lvl as u32;
+            if col != c || node.is_subtotal {
+                g.entry((r, col)).or_insert((PivotCellKind::RowHeader, CellValue::Text(seg.clone())));
+            }
+        }
+    }
     let own_rows = if is_outline { 1 } else { node.cached_span };
     let mut cursor = if is_outline { offset + own_rows } else { offset };
     for child in &node.children {
@@ -144,6 +154,47 @@ fn walk_row(
         walk_row(child, d, cursor, &p, meta, is_outline, g, leaves);
         cursor += span;
     }
+}
+
+/// 遍历行/列表头树,返回 (列叶子, 行叶子):offset -> 查值路径(小计段为空串)。
+/// 同时把表头单元格写入 g。pivot_layout 与 pivot_leaf_paths 共用,保证遍历口径一致。
+fn collect_leaves(
+    meta: &PivotMeta,
+    is_outline: bool,
+    g: &mut Grid,
+) -> (BTreeMap<u32, Vec<String>>, BTreeMap<u32, Vec<String>>) {
+    let mut col_leaves: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut cursor = 0u32;
+    for child in &meta.col_tree.children {
+        let seg = if child.is_subtotal { String::new() } else { child.value.clone() };
+        walk_col(child, 0, cursor, &[seg], meta, g, &mut col_leaves);
+        cursor += child.cached_span;
+    }
+    let mut row_leaves: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut cursor = 0u32;
+    for child in &meta.row_tree.children {
+        let span = if is_outline { child.outline_span } else { child.cached_span };
+        let seg = if child.is_subtotal { String::new() } else { child.value.clone() };
+        walk_row(child, 0, cursor, &[seg], meta, is_outline, g, &mut row_leaves);
+        cursor += span;
+    }
+    (col_leaves, row_leaves)
+}
+
+/// 透视图用:返回 (行叶子路径, 列叶子路径),按显示顺序,已排除小计键路径(任一段为空串)。
+/// 无行字段/无列字段时对应列表为空,由调用方按"单个空路径"处理。
+/// 已知限制:真实空值分类的路径段也是空串,会被一并排除。
+pub fn pivot_leaf_paths(meta_in: &PivotMeta) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+    let mut m = meta_in.clone();
+    m.compute_spans();
+    let is_outline = matches!(m.layout_mode, PivotLayoutMode::Outline | PivotLayoutMode::Compact);
+    let mut g = Grid::new();
+    let (cols, rows) = collect_leaves(&m, is_outline, &mut g);
+    let keep = |p: &Vec<String>| !p.iter().any(|x| x.is_empty());
+    (
+        rows.into_values().filter(|p| keep(p)).collect(),
+        cols.into_values().filter(|p| keep(p)).collect(),
+    )
 }
 
 /// 展开透视表为单元格列表(绝对坐标)。内部会 clone 并重算 span,不修改入参。
@@ -161,7 +212,7 @@ pub fn pivot_layout(meta_in: &PivotMeta) -> PivotLayout {
 
     // 筛选区:字段名在 (fi, base_col),值标签在 (fi, base_col+1)
     for (fi, f) in meta.filter_fields.iter().enumerate() {
-        let r = fi as u32;
+        let r = meta.filter_row_start + fi as u32;
         put(&mut g, r, meta.base_col, PivotCellKind::FilterName, &f.name);
         let label = if f.selected_values.is_empty() {
             "(全部)".to_string()
@@ -173,24 +224,8 @@ pub fn pivot_layout(meta_in: &PivotMeta) -> PivotLayout {
         put(&mut g, r, meta.base_col + 1, PivotCellKind::FilterValue, &label);
     }
 
-    // 列表头树
-    let mut col_leaves: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut cursor = 0u32;
-    for child in &meta.col_tree.children {
-        let seg = if child.is_subtotal { String::new() } else { child.value.clone() };
-        walk_col(child, 0, cursor, &[seg], meta, &mut g, &mut col_leaves);
-        cursor += child.cached_span;
-    }
-
-    // 行表头树
-    let mut row_leaves: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut cursor = 0u32;
-    for child in &meta.row_tree.children {
-        let span = if is_outline { child.outline_span } else { child.cached_span };
-        let seg = if child.is_subtotal { String::new() } else { child.value.clone() };
-        walk_row(child, 0, cursor, &[seg], meta, is_outline, &mut g, &mut row_leaves);
-        cursor += span;
-    }
+    // 行/列表头树(与透视图共用 collect_leaves)
+    let (col_leaves, row_leaves) = collect_leaves(meta, is_outline, &mut g);
 
     let empty: Vec<String> = Vec::new();
     let col_iter: Vec<(u32, &Vec<String>)> = if col_leaves.is_empty() {
@@ -229,7 +264,7 @@ pub fn pivot_layout(meta_in: &PivotMeta) -> PivotLayout {
     // 总计:位置由叶子偏移现算(与渲染一致)
     let grand_total_row = meta.base_row + meta.data_row_start + row_leaves.keys().max().copied().unwrap_or(0) + 1;
     let grand_total_col = meta.base_col + meta.data_col_start + col_leaves.keys().max().copied().unwrap_or(0) + n_values;
-    let total_label = "总计";
+    let total_label: &str = meta.grand_total_caption.as_deref().unwrap_or("总计");
 
     // 横向总计(最右列):有列字段且 col_grand_totals
     if has_col && meta.col_grand_totals {
@@ -237,7 +272,7 @@ pub fn pivot_layout(meta_in: &PivotMeta) -> PivotLayout {
         for vidx in 0..n_values {
             let label = if n_values > 1 {
                 let name = meta.value_fields.get(vidx as usize).map(|v| v.name.as_str()).unwrap_or("");
-                format!("{}-{}", total_label, name)
+                format!("{} {}", total_label, name)
             } else {
                 total_label.to_string()
             };
@@ -387,11 +422,11 @@ fn round_sig15(v: f64) -> f64 {
 
 /// 小计节点的显示标签(渲染层共用,pivot_layout 与 tile 都调它)。
 /// 有值字段名:"{节点值} {值字段名}"(对齐 OnlyOffice,如 "普通 Sales的Sum");
-/// 无值字段名(单值字段或行方向):"{节点值} Total"。
+/// 无值字段名(单值字段或行方向):"{节点值} 总计"(对齐 Excel/ONLYOFFICE 中文版)。
 pub fn subtotal_label(node_value: &str, value_name: Option<&str>) -> String {
     match value_name {
         Some(n) if !n.is_empty() => format!("{} {}", node_value, n),
-        _ => format!("{} Total", node_value),
+        _ => format!("{} 总计", node_value),
     }
 }
 
@@ -406,8 +441,8 @@ mod subtotal_label_tests {
 
     #[test]
     fn without_value_name_falls_back_to_total() {
-        assert_eq!(subtotal_label("East", None), "East Total");
-        assert_eq!(subtotal_label("East", Some("")), "East Total");
+        assert_eq!(subtotal_label("East", None), "East 总计");
+        assert_eq!(subtotal_label("East", Some("")), "East 总计");
     }
 }
 
@@ -468,6 +503,45 @@ mod tests {
         meta.data.insert(vec![s("West"), s("")], vec![], 0, 200.0);
         meta.data.insert(vec![], vec![], 0, 500.0);
         meta
+    }
+
+    #[test]
+    fn leaf_paths_exclude_subtotals_in_all_layouts() {
+        let want: Vec<Vec<String>> = [("East", "Apple"), ("East", "Banana"), ("West", "Apple"), ("West", "Banana")]
+            .iter()
+            .map(|(a, b)| vec![a.to_string(), b.to_string()])
+            .collect();
+        for mode in [PivotLayoutMode::Outline, PivotLayoutMode::Compact, PivotLayoutMode::Tabular] {
+            for bottom in [false, true] {
+                let mut m = sample_meta();
+                m.layout_mode = mode.clone();
+                m.subtotals_bottom = bottom;
+                let (rows, cols) = pivot_leaf_paths(&m);
+                assert_eq!(rows, want, "mode={:?} bottom={}", mode, bottom);
+                assert!(cols.is_empty(), "无列字段时列叶子应为空");
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_paths_columns_exclude_subtotals() {
+        let leaf = |v: &str| PivotHeaderNode::new(v);
+        let sub = |v: &str| PivotHeaderNode { value: v.into(), is_subtotal: true, ..Default::default() };
+        let mut q1 = PivotHeaderNode::new("Q1");
+        q1.children = vec![leaf("Apple"), leaf("Banana"), sub("Q1")];
+        let mut q2 = PivotHeaderNode::new("Q2");
+        q2.children = vec![leaf("Apple"), sub("Q2")];
+        let mut m = sample_meta();
+        m.col_field_names = vec!["Quarter".into(), "Product".into()];
+        m.col_tree = PivotHeaderNode { children: vec![q1, q2], ..Default::default() };
+        m.value_fields = vec![PivotFieldDef::new("SalesSum"), PivotFieldDef::new("Qty")];
+        let (rows, cols) = pivot_leaf_paths(&m);
+        let want: Vec<Vec<String>> = [("Q1", "Apple"), ("Q1", "Banana"), ("Q2", "Apple")]
+            .iter()
+            .map(|(a, b)| vec![a.to_string(), b.to_string()])
+            .collect();
+        assert_eq!(cols, want);
+        assert_eq!(rows.len(), 4, "行叶子不受列树影响");
     }
 
     #[test]

@@ -73,7 +73,7 @@ fn main() {
         let max_rows = 50u32;
         for i in 0..wb.sheets.len() {
             let sheet_name = wb.sheets[i].name.clone();
-            let mut renderer = roe_core::tile::CalcTileRenderer::new(&wb);
+            let mut renderer = roe_api::test_support::new_renderer(&wb);
             renderer.sheet_idx = i;
             // v122: 迁移至 render_viewport_into（roe-ext_progress_v114第二步），
             // 用 scroll=0/zoom=100/header=0 模拟"无滚动无缩放无标题栏的整表渲染"，

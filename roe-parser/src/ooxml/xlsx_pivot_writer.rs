@@ -10,6 +10,8 @@ pub struct PivotFieldSpec {
     pub items: Vec<String>,
     /// 数值字段(值字段)置 true,写成数值型 sharedItems
     pub numeric: bool,
+    /// v374:被筛掉(未选中)的取值,写成 <item h="1">;空 = 不筛选
+    pub hidden: Vec<String>,
 }
 
 pub struct PivotDataSpec {
@@ -92,8 +94,8 @@ pub fn cache_definition_xml(sp: &PivotWriteSpec) -> Option<String> {
         cf.push_str(&format!(r#"<cacheField name="{}" numFmtId="0">{}</cacheField>"#, esc(&f.name), si));
     }
     Some(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" saveData=\"0\" refreshOnLoad=\"1\" createdVersion=\"4\" refreshedVersion=\"4\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{}</cacheFields></pivotCacheDefinition>",
-        esc(&sp.source_ref), esc(&sp.source_sheet), sp.fields.len(), cf
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<pivotCacheDefinition xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" saveData=\"0\" refreshOnLoad=\"1\" createdVersion=\"4\" refreshedVersion=\"4\" minRefreshableVersion=\"3\"><cacheSource type=\"worksheet\"><worksheetSource ref=\"{}\" sheet=\"{}\"/></cacheSource><cacheFields count=\"{}\">{}</cacheFields><extLst><ext uri=\"{{725AE2AE-9491-48be-B2B4-4EB974FC3084}}\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\"><x14:pivotCacheDefinition pivotCacheId=\"{}\"/></ext></extLst></pivotCacheDefinition>",
+        esc(&sp.source_ref), esc(&sp.source_sheet), sp.fields.len(), cf, sp.cache_id
     ))
 }
 
@@ -122,6 +124,9 @@ pub fn pivot_table_xml(sp: &PivotWriteSpec) -> Option<String> {
         if is_data {
             attrs.push_str(r#" dataField="1""#);
         }
+        if axis == Some("axisPage") && !f.hidden.is_empty() {
+            attrs.push_str(r#" multipleItemSelectionAllowed="1""#);
+        }
         {
             use roe_model::calc::PivotLayoutMode as M;
             attrs.push_str(match sp.layout {
@@ -136,7 +141,11 @@ pub fn pivot_table_xml(sp: &PivotWriteSpec) -> Option<String> {
         if axis.is_some() && !f.items.is_empty() {
             let mut items = format!(r#"<items count="{}">"#, f.items.len() + 1);
             for i in 0..f.items.len() {
-                items.push_str(&format!(r#"<item x="{i}"/>"#));
+                if f.hidden.contains(&f.items[i]) {
+                    items.push_str(&format!(r#"<item h="1" x="{i}"/>"#));
+                } else {
+                    items.push_str(&format!(r#"<item x="{i}"/>"#));
+                }
             }
             items.push_str(r#"<item t="default"/></items>"#);
             pf.push_str(&format!("<pivotField{attrs}>{items}</pivotField>"));
@@ -424,7 +433,11 @@ pub fn build_spec(sheets: &[Sheet], sheet_idx: usize, ordinal: u32) -> Option<Pi
                 }
             }
         }
-        fields.push(PivotFieldSpec { name: h.clone(), items, numeric: kinds[i].numeric() });
+        let hidden: Vec<String> = match meta.field_filters.get(h) {
+            Some(allowed) if !allowed.is_empty() => items.iter().filter(|v| !allowed.contains(v)).cloned().collect(),
+            _ => Vec::new(),
+        };
+        fields.push(PivotFieldSpec { name: h.clone(), items, numeric: kinds[i].numeric(), hidden });
     }
 
     Some(PivotWriteSpec {
@@ -448,15 +461,267 @@ pub fn build_spec(sheets: &[Sheet], sheet_idx: usize, ordinal: u32) -> Option<Pi
     })
 }
 
+// ─── 切片器写出(v373):slicerCache / slicers / drawing 锚点 / 各处挂接 ───────────────
+
+/// 一个可写出的切片器(已确认其透视表写出、字段为文本轴字段)。
+pub struct SlicerWrite {
+    pub cache_no: usize,
+    pub cache_name: String,
+    pub name: String,
+    pub field: String,
+    pub caption: String,
+    pub style: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub pivot_name: String,
+    pub tab_id: usize,
+    pub cache_id: u32,
+    /// (sharedItems 下标, 是否选中);下标即 PivotFieldSpec.items 的顺序
+    pub items: Vec<(usize, bool)>,
+}
+
+/// 为某透视表 sheet 构造可写出的切片器。数值字段/无候选项的字段跳过。
+/// cache_no 为工作簿内全局编号(累加);used 用于保证 slicerCache/slicer 名称唯一。
+pub fn build_slicers(
+    sheets: &[Sheet],
+    sheet_idx: usize,
+    sp: &PivotWriteSpec,
+    cache_no: &mut usize,
+    used: &mut std::collections::HashSet<String>,
+) -> Vec<SlicerWrite> {
+    let Some(meta) = sheets.get(sheet_idx).and_then(|s| s.pivot.as_ref()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for sl in &meta.slicers {
+        let Some(fi) = sp.fields.iter().position(|f| f.name == sl.field) else { continue };
+        let f = &sp.fields[fi];
+        if f.numeric || f.items.is_empty() {
+            continue;
+        }
+        let sel: Vec<String> = match meta.field_filters.get(&sl.field) {
+            Some(v) => v.clone(),
+            None => meta.filter_fields.iter().find(|p| p.name == sl.field)
+                .map(|p| p.selected_values.clone()).unwrap_or_default(),
+        };
+        let items: Vec<(usize, bool)> = f.items.iter().enumerate()
+            .map(|(i, t)| (i, sel.is_empty() || sel.contains(t))).collect();
+        *cache_no += 1;
+        let safe: String = sl.field.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        let mut cache_name = format!("Slicer_{safe}");
+        if !used.insert(format!("c:{}", cache_name.to_lowercase())) {
+            cache_name = format!("{cache_name}_{}", *cache_no);
+            used.insert(format!("c:{}", cache_name.to_lowercase()));
+        }
+        let mut name = sl.field.clone();
+        if !used.insert(format!("n:{}", name.to_lowercase())) {
+            name = format!("{} {}", sl.field, *cache_no);
+            used.insert(format!("n:{}", name.to_lowercase()));
+        }
+        out.push(SlicerWrite {
+            cache_no: *cache_no,
+            cache_name,
+            name,
+            field: sl.field.clone(),
+            caption: sl.caption.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| sl.field.clone()),
+            style: sl.style.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| "SlicerStyleLight1".to_string()),
+            x: sl.x, y: sl.y, w: sl.w, h: sl.h,
+            pivot_name: sp.name.clone(),
+            tab_id: sheet_idx + 1,
+            cache_id: sp.cache_id,
+            items,
+        });
+    }
+    out
+}
+
+/// xl/slicerCaches/slicerCacheN.xml
+pub fn slicer_cache_xml(s: &SlicerWrite) -> String {
+    let mut items = String::new();
+    for (x, on) in &s.items {
+        if *on { items.push_str(&format!(r#"<i x="{x}" s="1"/>"#)); } else { items.push_str(&format!(r#"<i x="{x}"/>"#)); }
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<slicerCacheDefinition xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\"><pivotTables><pivotTable tabId=\"{}\" name=\"{}\"/></pivotTables><data><tabular pivotCacheId=\"{}\"><items count=\"{}\">{}</items></tabular></data></slicerCacheDefinition>",
+        esc(&s.cache_name), esc(&s.field), s.tab_id, esc(&s.pivot_name), s.cache_id, s.items.len(), items
+    )
+}
+
+/// xl/slicers/slicerN.xml:一张 sheet 一个部件,列该 sheet 全部切片器。
+pub fn slicers_part_xml(list: &[SlicerWrite]) -> String {
+    let mut body = String::new();
+    for s in list {
+        body.push_str(&format!(
+            r#"<slicer name="{}" cache="{}" caption="{}" style="{}" rowHeight="193675"/>"#,
+            esc(&s.name), esc(&s.cache_name), esc(&s.caption), esc(&s.style)
+        ));
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<slicers xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{body}</slicers>"
+    )
+}
+
+/// drawing 里的切片器锚点:absoluteAnchor + mc:AlternateContent(Choice=slicer graphicFrame,Fallback=提示形状)。
+pub fn slicer_anchor_xml(s: &SlicerWrite, shape_id: usize) -> String {
+    let x = (s.x as f64 * 12700.0).round() as i64;
+    let y = (s.y as f64 * 12700.0).round() as i64;
+    let cx = (s.w as f64 * 12700.0).round() as i64;
+    let cy = (s.h as f64 * 12700.0).round() as i64;
+    let id = shape_id;
+    let name = esc(&s.name);
+    format!(
+        r##"<xdr:absoluteAnchor><xdr:pos x="{x}" y="{y}"/><xdr:ext cx="{cx}" cy="{cy}"/><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14"><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" name="{name}"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="0" name=""/><xdr:cNvSpPr><a:spLocks noTextEdit="1"/></xdr:cNvSpPr></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:prstClr val="white"/></a:solidFill><a:ln w="1"><a:solidFill><a:prstClr val="green"/></a:solidFill></a:ln></xdr:spPr><xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip"/><a:lstStyle/><a:p><a:r><a:rPr sz="1100"/><a:t>This shape represents a slicer. Slicers are not supported in this version.</a:t></a:r></a:p></xdr:txBody></xdr:sp></mc:Fallback></mc:AlternateContent><xdr:clientData/></xdr:absoluteAnchor>"##
+    )
+}
+
+/// workbook.xml 的 extLst(x14:slicerCaches);rids 为各 slicerCache 的关系 id。
+pub fn workbook_slicer_caches_xml(rids: &[String]) -> String {
+    if rids.is_empty() { return String::new(); }
+    let mut s = String::from(r##"<extLst><ext uri="{BBE1A952-AA13-448e-AADC-164F8A28A991}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicerCaches>"##);
+    for r in rids { s.push_str(&format!(r#"<x14:slicerCache r:id="{r}"/>"#)); }
+    s.push_str("</x14:slicerCaches></ext></extLst>");
+    s
+}
+
+/// 追加 slicerCache / slicer 的 Override,以及仅含切片器的 sheet 所需的 drawing Override
+/// (drawings_before = 已登记的 drawing 数,extra_drawings = 多出来的个数)。
+pub fn append_slicer_content_types(
+    ct: String, n_caches: usize, n_parts: usize, drawings_before: usize, extra_drawings: usize,
+) -> String {
+    if n_caches == 0 && n_parts == 0 && extra_drawings == 0 { return ct; }
+    let mut add = String::new();
+    for i in 1..=n_caches {
+        add.push_str(&format!(r#"<Override PartName="/xl/slicerCaches/slicerCache{i}.xml" ContentType="application/vnd.ms-excel.slicerCache+xml"/>"#));
+    }
+    for i in 1..=n_parts {
+        add.push_str(&format!(r#"<Override PartName="/xl/slicers/slicer{i}.xml" ContentType="application/vnd.ms-excel.slicer+xml"/>"#));
+    }
+    for i in (drawings_before + 1)..=(drawings_before + extra_drawings) {
+        add.push_str(&format!(r#"<Override PartName="/xl/drawings/drawing{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#));
+    }
+    match ct.rfind("</Types>") {
+        Some(pos) => format!("{}{}{}", &ct[..pos], add, &ct[pos..]),
+        None => ct,
+    }
+}
+
+/// workbook.xml:登记 definedName Slicer_xxx = #N/A(WPS/Excel 样本均有)。
+pub fn inject_defined_names(xml: String, names: &[String]) -> String {
+    if names.is_empty() { return xml; }
+    let items: String = names.iter().map(|n| format!(r##"<definedName name="{}">#N/A</definedName>"##, esc(n))).collect();
+    if let Some(pos) = xml.find("</definedNames>") {
+        format!("{}{}{}", &xml[..pos], items, &xml[pos..])
+    } else if let Some(pos) = xml.find("</sheets>") {
+        let p = pos + "</sheets>".len();
+        format!("{}<definedNames>{}</definedNames>{}", &xml[..p], items, &xml[p..])
+    } else {
+        xml
+    }
+}
+
+/// sheet XML 最后一步:并入 x14:slicerList(已有 extLst 则追加其内,否则新建),并确保声明 xmlns:r。
+pub fn inject_slicer_list(xml: String, rid: &str) -> String {
+    let ext = format!(
+        r##"<ext uri="{{A8765BA9-456A-4dab-B4F3-ACF838C121DE}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:slicerList><x14:slicer r:id="{rid}"/></x14:slicerList></ext>"##
+    );
+    let mut out = if let Some(pos) = xml.rfind("</extLst></worksheet>") {
+        format!("{}{}{}", &xml[..pos], ext, &xml[pos..])
+    } else if let Some(pos) = xml.rfind("</worksheet>") {
+        format!("{}<extLst>{}</extLst>{}", &xml[..pos], ext, &xml[pos..])
+    } else {
+        xml
+    };
+    if !out.contains("xmlns:r=") {
+        out = out.replacen(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            1,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sl_sample() -> SlicerWrite {
+        SlicerWrite {
+            cache_no: 1, cache_name: "Slicer_Category".into(), name: "Category".into(), field: "Category".into(),
+            caption: "Category".into(), style: "SlicerStyleLight1".into(),
+            x: 10.0, y: 20.0, w: 140.0, h: 200.0,
+            pivot_name: "PivotTable1".into(), tab_id: 2, cache_id: 1,
+            items: vec![(0, true), (1, false), (2, true)],
+        }
+    }
+
+    #[test]
+    fn slicer_parts_xml_shape() {
+        let s = sl_sample();
+        let c = slicer_cache_xml(&s);
+        assert!(c.contains(r#"name="Slicer_Category" sourceName="Category""#), "{c}");
+        assert!(c.contains(r#"<pivotTable tabId="2" name="PivotTable1"/>"#), "{c}");
+        assert!(c.contains(r#"pivotCacheId="1""#) && c.contains(r#"<items count="3">"#), "{c}");
+        assert!(c.contains(r#"<i x="0" s="1"/>"#) && c.contains(r#"<i x="1"/>"#) && c.contains(r#"<i x="2" s="1"/>"#), "{c}");
+        let p = slicers_part_xml(&[s]);
+        assert!(p.contains(r#"<slicer name="Category" cache="Slicer_Category" caption="Category" style="SlicerStyleLight1""#), "{p}");
+    }
+
+    #[test]
+    fn slicer_anchor_has_slicer_uri_and_emu() {
+        let a = slicer_anchor_xml(&sl_sample(), 5);
+        assert!(a.contains("drawing/2010/slicer") && a.contains(r#"<xdr:pos x="127000" y="254000"/>"#), "{a}");
+        assert!(a.contains(r#"<xdr:cNvPr id="5" name="Category"/>"#), "{a}");
+    }
+
+    #[test]
+    fn slicer_injections() {
+        // sheet:已有 extLst 并入;无 extLst 则新建
+        let a = inject_slicer_list("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><extLst><ext uri=\"x\"/></extLst></worksheet>".into(), "rIdSl1");
+        assert!(a.matches("<extLst>").count() == 1 && a.contains("x14:slicerList") && a.contains("xmlns:r="), "{a}");
+        let b = inject_slicer_list("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>".into(), "rIdSl1");
+        assert!(b.contains("<extLst><ext uri=\"{A8765BA9") && b.ends_with("</extLst></worksheet>"), "{b}");
+        // workbook:无 definedNames 则新建在 </sheets> 之后;有则追加
+        let n = vec!["Slicer_Category".to_string()];
+        let w1 = inject_defined_names("<workbook><sheets/></workbook>".replace("<sheets/>", "<sheets></sheets>"), &n);
+        assert!(w1.contains("</sheets><definedNames><definedName name=\"Slicer_Category\">#N/A</definedName></definedNames>"), "{w1}");
+        let w2 = inject_defined_names("<workbook><sheets></sheets><definedNames><definedName name=\"A\">1</definedName></definedNames></workbook>".into(), &n);
+        assert!(w2.matches("<definedNames>").count() == 1 && w2.contains("Slicer_Category"), "{w2}");
+        // Content_Types
+        let ct = append_slicer_content_types("<Types></Types>".into(), 2, 1, 3, 1);
+        assert!(ct.contains("slicerCache2.xml") && ct.contains("slicer1.xml") && ct.contains("drawing4.xml") && !ct.contains("drawing3.xml"), "{ct}");
+    }
+
+    #[test]
+    fn hidden_items_written_as_h1_on_axis() {
+        let mut sp = sample();
+        let ri = sp.row_fields[0];
+        let hidden_val = sp.fields[ri].items[1].clone();
+        sp.fields[ri].hidden = vec![hidden_val];
+        let xml = pivot_table_xml(&sp).expect("xml");
+        assert!(xml.contains(r#"<item h="1" x="1"/>"#), "{xml}");
+        assert!(xml.contains(r#"<item x="0"/>"#), "{xml}");
+    }
+
+    #[test]
+    fn hidden_page_field_gets_multiple_selection_flag() {
+        let mut sp = sample();
+        // sample() 无页字段:把第一个行字段挪成页字段,保证测试真正执行
+        let pi = sp.row_fields.remove(0);
+        sp.page_fields.push(pi);
+        assert!(!sp.fields[pi].items.is_empty(), "页字段需有候选项");
+        let v = sp.fields[pi].items[0].clone();
+        sp.fields[pi].hidden = vec![v];
+        let xml = pivot_table_xml(&sp).expect("xml");
+        assert!(xml.contains("multipleItemSelectionAllowed=\"1\""), "{xml}");
+    }
 
     fn sample() -> PivotWriteSpec {
         let f = |n: &str, items: &[&str], numeric: bool| PivotFieldSpec {
             name: n.to_string(),
             items: items.iter().map(|s| s.to_string()).collect(),
             numeric,
+            hidden: vec![],
         };
         PivotWriteSpec {
             name: "数据透视表1".into(),
@@ -513,13 +778,14 @@ mod tests {
         assert!(pt.contains(r#"<dataField name="Sales的Sum" fld="3" baseField="0" baseItem="0"/>"#));
         let cache = cache_definition_xml(&sp).unwrap();
         assert!(cache.contains(r#"saveData="0" refreshOnLoad="1""#));
+        assert!(cache.contains(r#"<x14:pivotCacheDefinition pivotCacheId=""#), "缺 x14 扩展: {cache}");
         assert!(!cache.contains("r:id=\"rId"));
     }
 
     #[test]
     fn two_values_append_minus_two_and_level() {
         let mut sp = sample();
-        sp.fields.push(PivotFieldSpec { name: "Qty".into(), items: vec![], numeric: true });
+        sp.fields.push(PivotFieldSpec { name: "Qty".into(), items: vec![], numeric: true, hidden: vec![] });
         sp.data_fields.push(PivotDataSpec { name: "Qty的Avg".into(), fld: 4, agg: "mean".into() });
         let pt = pivot_table_xml(&sp).unwrap();
         assert!(pt.contains(r#"<colFields count="2"><field x="2"/><field x="-2"/></colFields>"#));
@@ -683,6 +949,7 @@ mod layout_roundtrip_tests {
             name: n.to_string(),
             items: items.iter().map(|s| s.to_string()).collect(),
             numeric,
+            hidden: vec![],
         };
         PivotWriteSpec {
             name: "数据透视表1".into(),

@@ -632,8 +632,11 @@ fn write_grp_sp_xml(
 
 fn write_sp_xml(shape: &Shape) -> String {
     let (off_ext, prst) = write_xfrm_and_geom(&shape.position, &shape.geometry);
+    if shape_is_cxn_v390(shape) {
+        return write_cxn_sp_xml(shape, &off_ext, &prst);
+    }
     let fill_xml = write_fill_xml_for_shape(&shape.style.fill, &shape.position);
-    let stroke_xml = write_stroke_xml(&shape.style.stroke);
+    let stroke_xml = write_stroke_xml_arrows_v390(shape);
     let effect_xml = write_shadow_xml_v316(&shape.style.shadow);
     let av_xml = geometry_av_xml_v316(&shape.geometry);
     let tx_body = write_tx_body(&shape.content, &shape.text_body);
@@ -648,13 +651,104 @@ fn write_sp_xml(shape: &Shape) -> String {
         None => "<p:nvPr/>".to_string(),
     };
 
-    format!(
+    let sp_xml = format!(
         r#"<p:sp>
 <p:nvSpPr><p:cNvPr id="{}" name="Shape {}"/><p:cNvSpPr/>{nv_pr}</p:nvSpPr>
 <p:spPr>{off_ext}<a:prstGeom prst="{prst}">{av_xml}</a:prstGeom>{fill_xml}{stroke_xml}{effect_xml}</p:spPr>
 {tx_body}</p:sp>
 "#,
         shape.id, shape.id
+    );
+    if shape_has_formula_v383(shape) {
+        format!(
+            r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14">{sp_xml}</mc:Choice></mc:AlternateContent>
+"#
+        )
+    } else {
+        sp_xml
+    }
+}
+
+/// v390: 直线类几何(line/straightConnector*/bentConnector*/curvedConnector*)
+/// 且带连接关系或箭头时,写成 <p:cxnSp>(无 txBody、无填充)。
+fn shape_is_cxn_v390(shape: &Shape) -> bool {
+    let connector_like = match &shape.geometry {
+        ShapeGeometry::Line => true,
+        ShapeGeometry::PresetPath(d) => {
+            let n = d.preset_name.as_str();
+            n == "line" || n.starts_with("straightConnector") || n.starts_with("bentConnector") || n.starts_with("curvedConnector")
+        }
+        _ => false,
+    };
+    connector_like
+        && (shape.st_cxn.is_some() || shape.end_cxn.is_some()
+            || shape.style.head_arrow.is_some() || shape.style.tail_arrow.is_some())
+}
+
+fn arrow_end_xml_v390(a: &Option<roe_model::common::ArrowType>, tag: &str) -> String {
+    use roe_model::common::ArrowType;
+    let t = match a {
+        Some(ArrowType::Arrow) => "arrow",
+        Some(ArrowType::Triangle) => "triangle",
+        Some(ArrowType::Oval) => "oval",
+        _ => return String::new(),
+    };
+    format!(r#"<a:{tag} type="{t}"/>"#)
+}
+
+/// v390: 描边 + 箭头。无箭头时与 write_stroke_xml 完全一致。
+fn write_stroke_xml_arrows_v390(shape: &Shape) -> String {
+    let h = arrow_end_xml_v390(&shape.style.head_arrow, "headEnd");
+    let t = arrow_end_xml_v390(&shape.style.tail_arrow, "tailEnd");
+    if h.is_empty() && t.is_empty() {
+        return write_stroke_xml(&shape.style.stroke);
+    }
+    match &shape.style.stroke {
+        Some(s) => {
+            let w = (s.width * 12700.0).round() as i64;
+            format!(r#"<a:ln w="{w}"><a:solidFill>{}</a:solidFill>{h}{t}</a:ln>"#, color_xml_v315(&s.color))
+        }
+        None => format!("<a:ln>{h}{t}</a:ln>"),
+    }
+}
+
+fn write_cxn_sp_xml(shape: &Shape, off_ext: &str, prst: &str) -> String {
+    let stroke_xml = write_stroke_xml_arrows_v390(shape);
+    let effect_xml = write_shadow_xml_v316(&shape.style.shadow);
+    let av_xml = geometry_av_xml_v316(&shape.geometry);
+    let st = shape.st_cxn.map(|(id, idx)| format!(r#"<a:stCxn id="{id}" idx="{idx}"/>"#)).unwrap_or_default();
+    let en = shape.end_cxn.map(|(id, idx)| format!(r#"<a:endCxn id="{id}" idx="{idx}"/>"#)).unwrap_or_default();
+    format!(
+        r#"<p:cxnSp>
+<p:nvCxnSpPr><p:cNvPr id="{id}" name="Connector {id}"/><p:cNvCxnSpPr>{st}{en}</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>
+<p:spPr>{off_ext}<a:prstGeom prst="{prst}">{av_xml}</a:prstGeom>{stroke_xml}{effect_xml}</p:spPr>
+</p:cxnSp>
+"#,
+        id = shape.id
+    )
+}
+
+fn shape_has_formula_v383(shape: &Shape) -> bool {
+    match &shape.content {
+        ShapeContent::Text(paras) => paras.iter().any(|p| p.runs.iter().any(|r| r.formula.is_some())),
+        _ => false,
+    }
+}
+
+/// v383: 公式 run -> <a14:m><m:oMathPara><m:oMath>…。字符属性用 a:rPr(见 latex_to_omml_pptx),
+/// 给每个 a:rPr 补 sz(百分之一磅)。命名空间声明写在元素自身上。
+fn write_math_run_xml_v383(f: &roe_model::writer::Formula, font_size: Option<f32>, inline: bool) -> String {
+    let pt = font_size.unwrap_or(if f.base_pt > 0.0 { f.base_pt } else { 18.0 });
+    let omml = super::latex_omml::latex_to_omml_pptx(&f.latex)
+        .replace("<a:rPr>", &format!(r#"<a:rPr lang="en-US" sz="{}">"#, (pt * 100.0).round() as i64));
+    if inline {
+        // v385: 混排段落内的公式为内联 <m:oMath>(无 oMathPara),m 声明写在 a14:m 上
+        return format!(
+            r#"<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">{omml}</a14:m>"#
+        );
+    }
+    format!(
+        r#"<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">{omml}</m:oMathPara></a14:m>"#
     )
 }
 
@@ -699,7 +793,7 @@ fn write_table_graphic_frame_xml(shape: &Shape, table: &roe_model::common::Table
             let mut paras = String::new();
             for c in &cell.content {
                 if let CellContent::Paragraph(p) = c {
-                    paras.push_str(&write_paragraph_xml(p));
+                    paras.push_str(&write_paragraph_xml_ex(p, false));
                 }
             }
             if paras.is_empty() { paras.push_str("<a:p/>"); }
@@ -1046,8 +1140,33 @@ fn write_tx_body(content: &ShapeContent, tb: &roe_model::impress::TextBodyProps)
 }
 
 fn write_paragraph_xml(p: &Paragraph) -> String {
+    write_paragraph_xml_ex(p, true)
+}
+
+/// v383: allow_math=false(表格单元格:PowerPoint 的 a14:m 需要 AlternateContent 外壳,
+/// 单元格里没有)时,公式 run 退回写 LaTeX 源码文字。
+fn write_paragraph_xml_ex(p: &Paragraph, allow_math: bool) -> String {
     let mut runs_xml = String::new();
+    // v385: 仅「单个公式、其余全空白」写 oMathPara,其余(混排/多公式)写内联 oMath
+    let math_inline = {
+        let nf = p.runs.iter().filter(|r| r.formula.is_some()).count();
+        let has_text = p.runs.iter().any(|r| r.formula.is_none() && !r.text.trim().is_empty());
+        nf > 1 || has_text
+    };
     for run in &p.runs {
+        // v383: 公式 run(text 为 U+FFFC 占位,formula 为 Some),必须在 text.is_empty() 判断之前分流。
+        if let Some(f) = &run.formula {
+            if allow_math {
+                runs_xml.push_str(&write_math_run_xml_v383(f, run.font_size, math_inline));
+            } else {
+                runs_xml.push_str(&format!(
+                    r#"<a:r>{}<a:t>{}</a:t></a:r>"#,
+                    write_rpr_xml_v319a(run),
+                    xml_escape_text(&f.latex)
+                ));
+            }
+            continue;
+        }
         if run.text.is_empty() {
             continue;
         }
@@ -1164,6 +1283,91 @@ mod tests {
         let parsed = PptxParser::parse(&bytes).expect("roundtrip parse failed");
         assert!((parsed.slide_size.0 - 720.0).abs() < 0.01);
         assert!((parsed.slide_size.1 - 540.0).abs() < 0.01);
+    }
+
+    const V383_OMML: &str = concat!(
+        r#"<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath>"#,
+        r#"<m:r><a:rPr lang="en-US"/><m:t>x</m:t></m:r>"#,
+        r#"<m:r><a:rPr lang="en-US"/><m:t>=</m:t></m:r>"#,
+        r#"<m:f><m:num><m:r><a:rPr lang="en-US"/><m:t>a</m:t></m:r></m:num>"#,
+        r#"<m:den><m:r><a:rPr lang="en-US"/><m:t>b</m:t></m:r></m:den></m:f>"#,
+        r#"</m:oMath></m:oMathPara>"#,
+    );
+
+    fn v383_formula_shape() -> Shape {
+        let f = crate::ooxml::pptx_math::build_formula(V383_OMML, 18.0).expect("formula");
+        let run = Run { text: "\u{FFFC}".to_string(), formula: Some(f), font_size: Some(18.0), ..Default::default() };
+        let para = Paragraph { runs: vec![run], ..Default::default() };
+        make_shape(2, ShapeGeometry::Rect, ShapeContent::Text(vec![para]))
+    }
+
+    fn v383_slide1_xml(bytes: &[u8]) -> String {
+        use std::io::Read;
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+        let mut f = z.by_name("ppt/slides/slide1.xml").unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn test_v383_export_formula_xml_structure() {
+        let prs = make_presentation(vec![make_slide(vec![v383_formula_shape()])]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let xml = v383_slide1_xml(&bytes);
+        assert!(xml.contains("<mc:AlternateContent"), "xml={xml}");
+        assert!(xml.contains(r#"Requires="a14""#));
+        assert!(xml.contains("<a14:m "));
+        assert!(xml.contains("<m:oMath>"));
+        assert!(xml.contains("<a:latin typeface=\"Cambria Math\"/>"));
+        assert!(!xml.contains("w:rPr"), "pptx 里不应出现 w:rPr");
+    }
+
+    #[test]
+    fn test_v385_export_inline_formula_mixed() {
+        let f = crate::ooxml::pptx_math::build_formula(V383_OMML, 18.0).expect("formula");
+        let para = Paragraph { runs: vec![
+            Run { text: "前文".to_string(), ..Default::default() },
+            Run { text: "\u{FFFC}".to_string(), formula: Some(f), font_size: Some(18.0), ..Default::default() },
+            Run { text: "后文".to_string(), ..Default::default() },
+        ], ..Default::default() };
+        let shape = make_shape(2, ShapeGeometry::Rect, ShapeContent::Text(vec![para]));
+        let prs = make_presentation(vec![make_slide(vec![shape])]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let xml = v383_slide1_xml(&bytes);
+        assert!(xml.contains("<mc:AlternateContent"), "xml={xml}");
+        assert!(xml.contains("<a14:m "));
+        assert!(xml.contains("<m:oMath>"));
+        assert!(!xml.contains("oMathPara"), "混排公式不应写 oMathPara");
+        let parsed = PptxParser::parse(&bytes).expect("roundtrip parse failed");
+        let mut texts = String::new();
+        let mut latex = None;
+        for sh in &parsed.slides[0].shapes {
+            if let ShapeContent::Text(paras) = &sh.content {
+                for p in paras { for r in &p.runs {
+                    match &r.formula { Some(f) => latex = Some(f.latex.clone()), None => texts.push_str(&r.text) }
+                }}
+            }
+        }
+        assert!(texts.contains("前文") && texts.contains("后文"), "texts={texts}");
+        assert!(latex.expect("应保留公式").contains("frac"));
+    }
+
+    #[test]
+    fn test_v383_export_formula_roundtrip_latex() {
+        let prs = make_presentation(vec![make_slide(vec![v383_formula_shape()])]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let parsed = PptxParser::parse(&bytes).expect("roundtrip parse failed");
+        let mut found = None;
+        for sh in &parsed.slides[0].shapes {
+            if let ShapeContent::Text(paras) = &sh.content {
+                for p in paras { for r in &p.runs {
+                    if let Some(f) = &r.formula { found = Some(f.latex.clone()); }
+                }}
+            }
+        }
+        let latex = found.expect("往返后应保留公式 run");
+        assert!(latex.contains("frac"), "latex={latex}");
     }
 
     #[test]
@@ -2983,5 +3187,42 @@ mod tests_v320i_probe {
         check("母版形状数不变", bm.shapes.len() == n_master_shapes);
         let _ = new_id;
         assert!(fails.is_empty(), "失败项: {:?}", fails);
+    }
+}
+
+
+#[cfg(test)]
+mod tests_cxn_rt {
+    use super::*;
+
+    fn load() -> roe_model::impress::Presentation {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test_samples/curated/pptx/large__sd_data_pptx__tdf114845_rotateShape.pptx");
+        let data = std::fs::read(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}"));
+        crate::ooxml::pptx::PptxParser::parse(&data).expect("parse")
+    }
+
+    fn conns(p: &roe_model::impress::Presentation) -> Vec<(u32, Option<(u32, u32)>, Option<(u32, u32)>, String, String, (f32, f32, f32, f32))> {
+        p.slides[0].shapes.iter().filter(|s| s.st_cxn.is_some() || s.end_cxn.is_some()).map(|s| {
+            (s.id, s.st_cxn, s.end_cxn,
+             format!("{:?}", s.style.head_arrow), format!("{:?}", s.style.tail_arrow),
+             (s.position.x(), s.position.y(), s.position.w(), s.position.h()))
+        }).collect()
+    }
+
+    #[test]
+    fn cxn_roundtrip_tdf114845() {
+        let a = load();
+        let before = conns(&a);
+        assert_eq!(before.len(), 3, "before: {:?}", before);
+        let bytes = PptxWriter::write(&a).expect("write");
+        let b = crate::ooxml::pptx::PptxParser::parse(&bytes).expect("reparse");
+        let after = conns(&b);
+        assert_eq!(before.len(), after.len(), "after: {:?}", after);
+        for (x, y) in before.iter().zip(after.iter()) {
+            assert_eq!((x.0, x.1, x.2, &x.3, &x.4), (y.0, y.1, y.2, &y.3, &y.4), "{:?} vs {:?}", x, y);
+            assert!((x.5.0 - y.5.0).abs() < 0.1 && (x.5.1 - y.5.1).abs() < 0.1
+                && (x.5.2 - y.5.2).abs() < 0.1 && (x.5.3 - y.5.3).abs() < 0.1, "{:?} vs {:?}", x, y);
+        }
     }
 }

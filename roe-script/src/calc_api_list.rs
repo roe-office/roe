@@ -135,7 +135,9 @@ pub(crate) const EXAMPLE_FUNCS: &[&str] = &[
     "calc_insert_shape", "calc_insert_textbox", "calc_set_object_text",
     "calc_set_object_fill", "calc_set_object_stroke",
     "calc_move_object_to_cell", "calc_resize_object_to_range",
-    "get_pivot_config", "pivot_set_config", "pivot_set_filter", "pivot_set_sort", "pivot_create",
+    "get_pivot_config", "pivot_set_config", "pivot_set_filter", "pivot_set_sort", "pivot_set_option", "pivot_create",
+    "slicer_insert", "slicer_list", "slicer_items", "slicer_set_selection", "slicer_set_rect", "slicer_set_caption", "slicer_delete",
+    "set_cell_text",
 ];
 
 /// 按函数名返回示例文本。示例直接引用 calc_api.rs 的常量,避免两处漂移。
@@ -180,8 +182,17 @@ fn example_for(name: &str) -> Option<String> {
         "get_pivot_config" => "get_pivot_config(1) 返回透视表当前配置 JSON:rows/cols/values(源列名)/filters(页字段名)/source_idx(数据源 sheet 下标)/fields(数据源全部列名);非透视 sheet 返回 err:;改透视表前先看一眼".to_string(),
         "pivot_set_config" => "pivot_set_config(1, `{\"rows\":[\"Region\"],\"cols\":[\"Product\"],\"values\":[\"Sales\"],\"filters\":[]}`) 就地整体设置字段布局,返回 ok 或 err:...;四个键都是字段名数组,缺省=空,键名写错会报错;字段必须是数据源列名且不能跨区域重复;保留原有筛选和排序(字段不再使用时自动清理);不能改聚合方式".to_string(),
         "pivot_set_filter" => "pivot_set_filter(1, \"Region\", `[\"East\",\"West\"]`) 设置某字段的筛选(只显示这些值),\"[]\" 清除;字段须是页/行/列字段,值字段不行;返回 ok 或 err:...".to_string(),
+        "slicer_insert" => "slicer_insert(1, \"Region\", 600.0, 40.0, 140.0, 200.0) 在透视表 sheet 上为页/行/列字段插入切片器,坐标宽高单位 pt(浮点数);成功返回 ok:切片器id;数值列字段暂不建议用".to_string(),
+        "slicer_list" => "slicer_list(1) 返回该透视表 sheet 上全部切片器的 JSON(id/field/caption/x/y/w/h);非透视 sheet 返回 err:".to_string(),
+        "slicer_items" => "slicer_items(1, 3) 返回 id=3 切片器的候选项 JSON [{value,selected}];id 先用 slicer_list 查".to_string(),
+        "slicer_set_selection" => "slicer_set_selection(1, 3, `[\"East\",\"West\"]`) 设置切片器选中项(等同筛选该字段),\"[]\" 全选;返回 ok 或 err:...".to_string(),
+        "slicer_set_rect" => "slicer_set_rect(1, 3, 600.0, 40.0, 140.0, 200.0) 移动/缩放切片器,单位 pt,w/h 必须大于 0;返回 ok 或 err:...".to_string(),
+        "slicer_set_caption" => "slicer_set_caption(1, 3, \"区域\") 修改切片器标题;空串恢复为字段名;返回 ok 或 err:...".to_string(),
+        "slicer_delete" => "slicer_delete(1, 3) 删除切片器,已施加的筛选保持不变;返回 ok 或 err:...".to_string(),
         "pivot_set_sort" => "pivot_set_sort(1, \"Product\", false) 行/列字段降序,true 升序(恢复默认);页字段、值字段会报错;返回 ok 或 err:...".to_string(),
+        "pivot_set_option" => "pivot_set_option(1, \"repeat_labels\", \"true\") 设置透视表单个开关;目前只支持 repeat_labels(重复所有项目标签),value 是字符串 \"true\" 或 \"false\";只在大纲形式下生效,紧凑形式开了也不变;返回 ok 或 err:...;当前值见 get_pivot_config 的 repeat_labels".to_string(),
         "pivot_create" => "pivot_create(0, `{\"rows\":[\"Region\"],\"cols\":[\"Product\"],\"values\":[\"Sales\"],\"agg\":\"sum\",\"filters\":{}}`, \"透视1\") 以 sheet 0 为数据源新建透视表 sheet,成功返回 ok:新sheet下标;agg 只能是 sum/mean/count/min/max;注意这里 filters 是对象 {\"字段\":[允许值]},空数组=仅作页字段不限制行,和 pivot_set_config 的数组形状不同;数据源不能是透视 sheet;sheet 名规则同 add_sheet".to_string(),
+        "set_cell_text" => "set_cell_text(0, 1, 0, \"00123\") 强制按文本写入,不做数字/布尔猜测;订单号、身份证号、邮编、电话等标识符用它;set_cell 会把看起来像数字的字符串写成数字(前导零、超过 15 位的整数串、inf/nan 已被保护为文本,但 \"1e5\"、\"+5\" 仍是数字);空串写入空单元格".to_string(),
         _ => return None,
     })
 }

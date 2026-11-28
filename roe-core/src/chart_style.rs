@@ -2,18 +2,18 @@
 //! 先把整个 JSON 解析成补丁,全部合法才写入,任一字段非法则一个字段都不改。
 
 use roe_model::common::Color;
-use roe_model::impress::{ChartGrouping, ChartKind, ChartModel, LegendPos};
+use roe_model::impress::{ChartGrouping, ChartKind, ChartModel, ChartSource, LegendPos};
 use roe_model::stat_chart::StatChartModel;
 use serde_json::{Map, Value};
 
 pub const STYLE_KEYS: &[&str] = &[
     "kind", "title", "show_legend", "show_grid", "x_axis_label", "y_axis_label",
     "border_color", "border_width", "grouping", "show_val",
-    "gap_width_pct", "overlap_pct", "hole_size_pct", "legend_pos",
+    "gap_width_pct", "overlap_pct", "hole_size_pct", "legend_pos", "source",
 ];
 pub const STAT_STYLE_KEYS: &[&str] = &["title", "show_legend", "show_grid", "legend_pos"];
 pub const KINDS: &[&str] = &[
-    "Bar", "HorizontalBar", "Line", "Pie", "Scatter", "Radar", "Area", "Doughnut",
+    "Bar", "HorizontalBar", "Line", "Pie", "Scatter", "Radar", "Area", "Doughnut", "Stock",
 ];
 pub const GROUPINGS: &[&str] = &["Standard", "Stacked", "PercentStacked"];
 pub const LEGEND_POSS: &[&str] = &["Top", "Bottom", "Left", "Right"];
@@ -80,6 +80,58 @@ fn get_num_opt(obj: &Map<String, Value>, key: &str) -> Result<Option<Option<f32>
     }
 }
 
+/// 图表数据源手填上限:内核刷新不截断,所以在这里卡住(与前台 extract_chart_data 的 500 行/12 系列一致)。
+pub const MAX_SOURCE_DATA_ROWS: u32 = 500;
+pub const MAX_SOURCE_SERIES: u32 = 12;
+
+fn src_uint(obj: &Map<String, Value>, key: &str, max: u64) -> Result<u32, String> {
+    match obj.get(key) {
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(x) if x <= max => Ok(x as u32),
+            _ => Err(format!("source.{key} 必须是 0..={max} 的整数,收到 {n}")),
+        },
+        Some(o) => Err(format!("source.{key} 必须是整数,收到 {o}")),
+        None => Err(format!("source 缺少字段 {key}")),
+    }
+}
+
+/// source: 缺省=不改;null=清除绑定;对象=设置(0-based 含端点)。
+fn get_source(obj: &Map<String, Value>) -> Result<Option<Option<ChartSource>>, String> {
+    let sv = match obj.get("source") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(None)),
+        Some(Value::Object(o)) => o,
+        Some(o) => return Err(format!("source 必须是对象或 null,收到 {o}")),
+    };
+    let sheet = src_uint(sv, "sheet", 65_535)?;
+    let r1 = src_uint(sv, "r1", 1_048_575)?;
+    let r2 = src_uint(sv, "r2", 1_048_575)?;
+    let c1 = src_uint(sv, "c1", 16_383)?;
+    let c2 = src_uint(sv, "c2", 16_383)?;
+    let header_row = match sv.get("header_row") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(o) => return Err(format!("source.header_row 必须是 true/false,收到 {o}")),
+    };
+    let cat_col = match sv.get("cat_col") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(o) => return Err(format!("source.cat_col 必须是 true/false,收到 {o}")),
+    };
+    if r1 > r2 || c1 > c2 {
+        return Err("source 区域须满足 r1<=r2 且 c1<=c2".to_string());
+    }
+    let data_rows = (r2 - r1 + 1).saturating_sub(header_row as u32);
+    if data_rows > MAX_SOURCE_DATA_ROWS {
+        return Err(format!("source 数据行数 {data_rows} 超过上限 {MAX_SOURCE_DATA_ROWS}"));
+    }
+    let series = (c2 - c1 + 1).saturating_sub(cat_col as u32);
+    if series > MAX_SOURCE_SERIES {
+        return Err(format!("source 系列数 {series} 超过上限 {MAX_SOURCE_SERIES}"));
+    }
+    Ok(Some(Some(ChartSource { sheet, r1, c1, r2, c2, header_row, cat_col, pivot: None })))
+}
+
 /// 对普通图应用格式补丁。reject_unknown=true 时未知键报错。
 pub fn apply_chart_style(m: &mut ChartModel, v: &Value, reject_unknown: bool) -> Result<(), String> {
     let obj = as_obj(v)?;
@@ -96,6 +148,7 @@ pub fn apply_chart_style(m: &mut ChartModel, v: &Value, reject_unknown: bool) ->
             "Radar" => ChartKind::Radar,
             "Area" => ChartKind::Area,
             "Doughnut" => ChartKind::Doughnut,
+            "Stock" => ChartKind::Stock,
             other => return Err(format!(
                 "kind={:?} 不合法,合法值(区分大小写): {}", other, KINDS.join(", "))),
         }),
@@ -147,6 +200,11 @@ pub fn apply_chart_style(m: &mut ChartModel, v: &Value, reject_unknown: bool) ->
         Some(o) => return Err(format!("legend_pos 必须是字符串或 null,收到 {o}")),
     };
 
+    let source = get_source(obj)?;
+    if source.is_some() && m.source.as_ref().map_or(false, |s| s.pivot.is_some()) {
+        return Err("透视图的数据源由透视表决定,不能通过样式补丁修改或清除 source;请删除后重建".to_string());
+    }
+
     // 全部校验通过,开始写入
     if let Some(k) = kind { m.kind = k; }
     if let Some(t) = title { m.title = t; }
@@ -162,6 +220,7 @@ pub fn apply_chart_style(m: &mut ChartModel, v: &Value, reject_unknown: bool) ->
     if let Some(x) = overlap { m.overlap_pct = x; }
     if let Some(x) = hole { m.hole_size_pct = x; }
     if let Some(x) = legend_pos { m.legend_pos = x; }
+    if let Some(x) = source { m.source = x; }
     Ok(())
 }
 
@@ -335,5 +394,109 @@ mod tests {
     fn non_object_rejected() {
         let mut m = model();
         assert!(apply_chart_style(&mut m, &j("[1]"), false).is_err());
+    }
+
+    const SRC_OK: &str = r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":2,"header_row":true,"cat_col":true}}"#;
+
+    fn pivot_model() -> ChartModel {
+        let mut m = model();
+        m.source = Some(ChartSource {
+            sheet: 7, r1: 0, c1: 0, r2: 0, c2: 0,
+            header_row: false, cat_col: true, pivot: Some("PT".to_string()),
+        });
+        m
+    }
+
+    #[test]
+    fn pivot_chart_rejects_source_object_patch() {
+        let mut m = pivot_model();
+        let e = apply_chart_style(&mut m, &j(SRC_OK), true).unwrap_err();
+        assert!(e.contains("透视"), "错误信息应说明原因: {e}");
+        let s = m.source.as_ref().unwrap();
+        assert_eq!(s.pivot.as_deref(), Some("PT"));
+        assert_eq!(s.sheet, 7);
+    }
+
+    #[test]
+    fn pivot_chart_rejects_source_null_patch() {
+        let mut m = pivot_model();
+        assert!(apply_chart_style(&mut m, &j(r#"{"source":null}"#), false).is_err());
+        assert_eq!(m.source.as_ref().and_then(|s| s.pivot.as_deref()), Some("PT"));
+    }
+
+    #[test]
+    fn pivot_chart_rejection_changes_nothing() {
+        let mut m = pivot_model();
+        let r = apply_chart_style(&mut m, &j(r#"{"title":"X","source":null}"#), true);
+        assert!(r.is_err());
+        assert!(m.title.is_none(), "被拒时 title 也不应被改");
+    }
+
+    #[test]
+    fn pivot_chart_style_patch_without_source_keeps_pivot() {
+        let mut m = pivot_model();
+        apply_chart_style(&mut m, &j(r#"{"title":"T","kind":"Line"}"#), true).unwrap();
+        assert_eq!(m.title.as_deref(), Some("T"));
+        assert_eq!(m.source.as_ref().and_then(|s| s.pivot.as_deref()), Some("PT"));
+    }
+
+    #[test]
+    fn source_set_and_clear() {
+        let mut m = model();
+        apply_chart_style(&mut m, &j(SRC_OK), true).unwrap();
+        let s = m.source.clone().unwrap();
+        assert_eq!((s.sheet, s.r1, s.c1, s.r2, s.c2, s.header_row, s.cat_col), (0, 0, 0, 3, 2, true, true));
+        apply_chart_style(&mut m, &j(r#"{"title":"T"}"#), true).unwrap();
+        assert!(m.source.is_some(), "缺省 source 键不改绑定");
+        apply_chart_style(&mut m, &j(r#"{"source":null}"#), true).unwrap();
+        assert!(m.source.is_none());
+    }
+
+    #[test]
+    fn source_defaults_header_false_cat_true() {
+        let mut m = model();
+        apply_chart_style(&mut m, &j(r#"{"source":{"sheet":1,"r1":2,"c1":3,"r2":5,"c2":4}}"#), true).unwrap();
+        let s = m.source.unwrap();
+        assert!(!s.header_row && s.cat_col && s.sheet == 1);
+    }
+
+    #[test]
+    fn source_row_and_series_limits() {
+        let mut m = model();
+        apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":500,"c2":1,"header_row":true}}"#), true).unwrap();
+        let e = apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":501,"c2":1,"header_row":true}}"#), true).unwrap_err();
+        assert!(e.contains("500"), "got: {e}");
+        apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":499,"c2":1,"header_row":false}}"#), true).unwrap();
+        assert!(apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":500,"c2":1,"header_row":false}}"#), true).is_err());
+        apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":12}}"#), true).unwrap();
+        let e = apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":13}}"#), true).unwrap_err();
+        assert!(e.contains("12"), "got: {e}");
+        apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":11,"cat_col":false}}"#), true).unwrap();
+        assert!(apply_chart_style(&mut m, &j(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":12,"cat_col":false}}"#), true).is_err());
+    }
+
+    #[test]
+    fn source_invalid_values_rejected_and_nothing_changes() {
+        for bad in [
+            r#"{"source":{"sheet":0,"r1":3,"c1":0,"r2":1,"c2":2}}"#,
+            r#"{"source":{"sheet":0,"r1":-1,"c1":0,"r2":1,"c2":2}}"#,
+            r#"{"source":{"sheet":0,"r1":0.5,"c1":0,"r2":1,"c2":2}}"#,
+            r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":1}}"#,
+            r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":1,"c2":20000}}"#,
+            r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":1,"c2":2,"header_row":"yes"}}"#,
+            r#"{"source":"A1:C4"}"#,
+        ] {
+            let mut m = model();
+            let body = format!(r#"{{"title":"X",{}"#, &bad[1..]);
+            assert!(apply_chart_style(&mut m, &j(&body), true).is_err(), "应拒绝: {bad}");
+            assert!(m.title.is_none() && m.source.is_none(), "任一字段非法,整体不生效: {bad}");
+        }
+    }
+
+    #[test]
+    fn stock_kind_accepted() {
+        let mut m = model();
+        apply_chart_style(&mut m, &j(r#"{"kind":"Stock"}"#), true).unwrap();
+        assert!(matches!(m.kind, ChartKind::Stock));
     }
 }

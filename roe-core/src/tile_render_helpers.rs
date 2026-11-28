@@ -209,6 +209,41 @@ pub fn cell_value_to_text_fmt(val: &roe_model::calc::CellValue, fmt: Option<&str
     }
 }
 
+/// v354: 同 cell_value_to_text_fmt,但额外返回数字格式分段颜色名(如 [Red] -> Some("Red"))
+pub fn cell_value_to_text_fmt_color(val: &roe_model::calc::CellValue, fmt: Option<&str>, date1904: bool) -> (String, Option<String>) {
+    use roe_model::calc::CellValue;
+    match val {
+        CellValue::Number(n) => {
+            if let Some(f) = fmt {
+                let parsed = crate::numfmt::parse_format(f);
+                let r = crate::numfmt::render_number(&parsed, *n, date1904);
+                return (r.text, r.color);
+            }
+            (cell_value_to_text_fmt(val, fmt, date1904), None)
+        }
+        CellValue::Formula { cached, .. } => match cached.as_ref() {
+            CellValue::Empty => (cell_value_to_text_fmt(val, fmt, date1904), None),
+            other => cell_value_to_text_fmt_color(other, fmt, date1904),
+        },
+        _ => (cell_value_to_text_fmt(val, fmt, date1904), None),
+    }
+}
+
+/// v354: 数字格式颜色名 -> RGB(Excel 8 色,大小写不敏感)
+pub fn numfmt_color_rgb(name: &str) -> Option<[u8; 3]> {
+    match name.trim().to_uppercase().as_str() {
+        "BLACK" => Some([0x00, 0x00, 0x00]),
+        "BLUE" => Some([0x00, 0x00, 0xFF]),
+        "CYAN" => Some([0x00, 0xFF, 0xFF]),
+        "GREEN" => Some([0x00, 0xFF, 0x00]),
+        "MAGENTA" => Some([0xFF, 0x00, 0xFF]),
+        "RED" => Some([0xFF, 0x00, 0x00]),
+        "WHITE" => Some([0xFF, 0xFF, 0xFF]),
+        "YELLOW" => Some([0xFF, 0xFF, 0x00]),
+        _ => None,
+    }
+}
+
 /// CellValue → 显示用文本
 pub fn cell_value_to_text(val: &roe_model::calc::CellValue) -> String {
     use roe_model::calc::{CellValue, CellError};
@@ -473,6 +508,10 @@ pub fn draw_cell_text_styled<'a, 'b>(
     // ROOT-082字体统一修复：见row_height_measure.rs同名注释，Layout/Paint
     // 两阶段必须用同一字体才能保证测量结果与实际渲染一致。
     builder.push_default(parley::StyleProperty::FontFamily(parley::FontFamily::named(font_family)));
+    // ROOT-128: 符号字符(☺等)单独用 DejaVu Sans,避免回退到纯位图的 Emoji 字体
+    for r in symbol_char_ranges(text) {
+        builder.push(parley::StyleProperty::FontFamily(parley::FontFamily::named("DejaVu Sans")), r);
+    }
     builder.push_default(LineHeight::Absolute(line_height_pt));
     builder.push_default(StyleProperty::FontSize(font_size_pt));
     if style.bold {
@@ -641,7 +680,14 @@ pub fn draw_cell_rich_text<'a, 'b>(
     let mut run_ranges: Vec<(std::ops::Range<usize>, &roe_model::calc::TextRun)> = Vec::new();
     for run in runs {
         let start = full_text.len();
-        full_text.push_str(&run.text);
+        // v349: 与 draw_cell_text 一致,未开 wrapText 时去掉换行符(\r\n 与 \r 一并处理),
+        // 在拼接阶段就过滤,保证各 run 的字节范围基于处理后的文本。
+        if wrap_text {
+            let t = run.text.replace("\r\n", "\n").replace('\r', "\n");
+            full_text.push_str(&t);
+        } else {
+            full_text.extend(run.text.chars().filter(|c| *c != '\n' && *c != '\r'));
+        }
         let end = full_text.len();
         run_ranges.push((start..end, run));
     }
@@ -672,14 +718,36 @@ pub fn draw_cell_rich_text<'a, 'b>(
     // ROOT-082字体统一修复：见row_height_measure.rs同名注释，Layout/Paint
     // 两阶段必须用同一字体才能保证测量结果与实际渲染一致。
     builder.push_default(parley::StyleProperty::FontFamily(parley::FontFamily::named(font_family)));
+    // ROOT-128: 符号字符(☺等)单独用 DejaVu Sans,避免回退到纯位图的 Emoji 字体
+    for r in symbol_char_ranges(&full_text) {
+        builder.push(parley::StyleProperty::FontFamily(parley::FontFamily::named("DejaVu Sans")), r);
+    }
     builder.push_default(LineHeight::Absolute(line_height_pt));
     builder.push_default(StyleProperty::FontSize(font_size_pt));
     if bold {
         builder.push_default(StyleProperty::FontWeight(FontWeight::BOLD));
     }
     for (range, run) in &run_ranges {
-        if run.strikethrough {
+        if let Some(hex) = &run.color {
+            let h = hex.trim_start_matches('#');
+            if h.len() == 6 {
+                if let (Ok(rr), Ok(gg), Ok(bb)) = (u8::from_str_radix(&h[0..2],16), u8::from_str_radix(&h[2..4],16), u8::from_str_radix(&h[4..6],16)) {
+                    builder.push(StyleProperty::Brush([rr,gg,bb,255]), range.clone());
+                }
+            }
+        }
+        // v349: 只含空白的 run 不画删除线(WPS 行为,避免行尾空格出现一条横线)
+        if run.strikethrough && !run.text.trim().is_empty() {
             builder.push(StyleProperty::Strikethrough(true), range.clone());
+        }
+        if run.bold {
+            builder.push(StyleProperty::FontWeight(FontWeight::BOLD), range.clone());
+        }
+        if run.italic {
+            builder.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone());
+        }
+        if run.underline {
+            builder.push(StyleProperty::Underline(true), range.clone());
         }
     }
     let mut layout: parley::Layout<[u8; 4]> = builder.build(&full_text);
@@ -742,8 +810,25 @@ pub fn draw_cell_rich_text<'a, 'b>(
     for line in layout.lines() {
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                render_glyph_run(&glyph_run, &mut pen, draw_x, draw_y_top, brush);
                 let style = glyph_run.style();
+                let brush = style.brush;
+                render_glyph_run(&glyph_run, &mut pen, draw_x, draw_y_top, brush);
+                if let Some(decoration) = &style.underline {
+                    let run_metrics = glyph_run.run().font_metrics();
+                    let offset = decoration.offset.unwrap_or(run_metrics.underline_offset);
+                    let size = decoration.size.unwrap_or(run_metrics.underline_size).max(1.0);
+                    let uy = draw_y_top + glyph_run.baseline() - offset;
+                    let lx0 = draw_x + glyph_run.offset();
+                    let lx1 = lx0 + glyph_run.advance();
+                    if lx1 > lx0 {
+                        if let Some(rect) = tiny_skia::Rect::from_xywh(lx0, uy - size / 2.0, lx1 - lx0, size) {
+                            let mut paint = Paint::default();
+                            paint.set_color_rgba8(brush[0], brush[1], brush[2], brush[3]);
+                            paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+                            pen.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), pen.clip_mask.as_ref());
+                        }
+                    }
+                }
                 if let Some(decoration) = &style.strikethrough {
                     let run_metrics = glyph_run.run().font_metrics();
                     let offset = decoration.offset.unwrap_or(run_metrics.strikethrough_offset);
@@ -898,6 +983,25 @@ pub fn cond_matches(val: &roe_model::calc::CellValue, condition: &str) -> bool {
 /// A3(`$B$3`)动态单元格引用限制的修复：给 cond_matches 增加 sheet 上下文，
 /// 与 ROOT-011（结构化表格引用）性质类似但实现路径不同（此处只是局部
 /// 函数签名扩展，不涉及 Table 数据结构）。
+/// v347: 解析 "Sheet2!$A$1" 形式的跨表单元格引用,返回该格的文本/数字字面量。
+fn resolve_cross_sheet_literal(raw: &str, wb: &roe_model::calc::Workbook) -> Option<String> {
+    use roe_model::calc::CellValue;
+    let (sn, addr) = raw.rsplit_once('!')?;
+    let sn = sn.trim().trim_matches('\'');
+    let sh = wb.sheets.iter().find(|x| x.name == sn)?;
+    let (r, c) = parse_cell_ref_local(addr.trim())?;
+    match sh.cells.get(r, c) {
+        CellValue::Text(t) => Some(t.clone()),
+        CellValue::Number(x) => Some(x.to_string()),
+        CellValue::Formula { cached, .. } => match cached.as_ref() {
+            CellValue::Text(t) => Some(t.clone()),
+            CellValue::Number(x) => Some(x.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn cond_matches_ctx(
     val: &roe_model::calc::CellValue,
     condition: &str,
@@ -919,6 +1023,17 @@ pub fn cond_matches_ctx(
     anchor_cell: Option<(u32, u32)>,
 ) -> bool {
     use roe_model::calc::CellValue;
+    // v347: 跨表引用(如 Sheet2!$A$1)作比较值:查出该格的值,换成字面量再走原逻辑。
+    if let Some(wb) = workbook {
+        if let Some((op0, rest)) = condition.split_once(':') {
+            if matches!(op0, "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "text_contains" | "text_not_contains" | "begins_with" | "ends_with") && rest.contains('!') {
+                if let Some(lit) = resolve_cross_sheet_literal(rest, wb) {
+                    let new_cond = format!("{}:{}", op0, lit);
+                    return cond_matches_ctx(val, &new_cond, sheet, workbook, evaluator, cell_ctx, anchor_cell);
+                }
+            }
+        }
+    }
     let parts: Vec<&str> = condition.splitn(3, ':').collect();
     let op = parts[0];
     let num_val = match val {
@@ -997,6 +1112,104 @@ pub fn cond_matches_ctx(
             let suffix = parts.get(1).map(|s| resolve_str_operand(s, sheet)).unwrap_or_default();
             str_val.map(|v| v.ends_with(&suffix)).unwrap_or(false)
         }
+        // v346: duplicateValues/uniqueValues——数规则范围内与当前格相同的值的个数。
+        // 规则范围通过(锚点+condition+当前格)在 sheet.cond_formats 里反查,不改函数签名。
+        "duplicate" | "unique" => {
+            let (sh, (cr, cc), anchor) = match (sheet, cell_ctx, anchor_cell) {
+                (Some(s), Some(c), Some(a)) => (s, c, a),
+                _ => return false,
+            };
+            let range = sh.cond_formats.iter().find_map(|r| match &r.kind {
+                roe_model::calc::ConditionalFormatKind::CellFormat { condition: c, .. }
+                    if c.as_str() == condition
+                        && r.range.start == anchor
+                        && cr >= r.range.start.0 && cr <= r.range.end.0
+                        && cc >= r.range.start.1 && cc <= r.range.end.1 => Some((r.range.start, r.range.end)),
+                _ => None,
+            });
+            let (st, en) = match range { Some(x) => x, None => return false };
+            fn dup_key(v: &roe_model::calc::CellValue) -> Option<String> {
+                use roe_model::calc::CellValue as V;
+                match v {
+                    V::Empty => None,
+                    V::Number(n) => Some(format!("n:{}", n)),
+                    V::Text(t) => Some(format!("s:{}", t.to_lowercase())),
+                    V::Formula { cached, .. } => dup_key(cached),
+                    other => Some(format!("o:{:?}", other)),
+                }
+            }
+            let my = match dup_key(val) { Some(k) => k, None => return false };
+            let mut count = 0u32;
+            let mut scanned = 0u32;
+            'scan: for r in st.0..=en.0 {
+                for c in st.1..=en.1 {
+                    scanned += 1;
+                    if scanned > 50_000 { break 'scan; }
+                    if dup_key(&sh.cells.get(r, c)).as_deref() == Some(my.as_str()) {
+                        count += 1;
+                        if op == "duplicate" && count > 1 { return true; }
+                    }
+                }
+            }
+            if op == "duplicate" { count > 1 } else { count == 1 }
+        }
+        // v349: top10 / above_average —— 与 duplicate 同样反查规则范围,
+        // 只有数值单元格参与排名/求均值。
+        "top10" | "above_average" => {
+            let (sh, (cr, cc), anchor) = match (sheet, cell_ctx, anchor_cell) {
+                (Some(s), Some(c), Some(a)) => (s, c, a),
+                _ => return false,
+            };
+            let range = sh.cond_formats.iter().find_map(|r| match &r.kind {
+                roe_model::calc::ConditionalFormatKind::CellFormat { condition: c, .. }
+                    if c.as_str() == condition
+                        && r.range.start == anchor
+                        && cr >= r.range.start.0 && cr <= r.range.end.0
+                        && cc >= r.range.start.1 && cc <= r.range.end.1 => Some((r.range.start, r.range.end)),
+                _ => None,
+            });
+            let (st, en) = match range { Some(x) => x, None => return false };
+            let my = match num_val { Some(v) => v, None => return false };
+            let mut nums: Vec<f64> = Vec::new();
+            let mut scanned = 0u32;
+            'scan2: for rr in st.0..=en.0 {
+                for c in st.1..=en.1 {
+                    scanned += 1;
+                    if scanned > 50_000 { break 'scan2; }
+                    let v = sh.cells.get(rr, c);
+                    let n = match &v {
+                        CellValue::Number(n) => Some(*n),
+                        CellValue::Formula { cached, .. } => cell_value_as_f64_local(cached),
+                        _ => None,
+                    };
+                    if let Some(n) = n { nums.push(n); }
+                }
+            }
+            if nums.is_empty() { return false; }
+            if op == "top10" {
+                let rank: f64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(10.0);
+                let rest: Vec<&str> = parts.get(2).map(|s| s.split(':').collect()).unwrap_or_default();
+                let bottom = rest.first().map(|s| *s == "bottom").unwrap_or(false);
+                let pct = rest.get(1).map(|s| *s == "pct").unwrap_or(false);
+                let total = nums.len();
+                let k = if pct { (((total as f64) * rank / 100.0).floor() as usize).max(1) } else { (rank as usize).max(1) };
+                let k = k.min(total);
+                if bottom {
+                    nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    my <= nums[k - 1]
+                } else {
+                    nums.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    my >= nums[k - 1]
+                }
+            } else {
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                let rest: Vec<&str> = condition.split(':').skip(1).collect();
+                let below = rest.first().map(|s| *s == "below").unwrap_or(false);
+                let eq = rest.get(1).map(|s| *s == "eq").unwrap_or(false);
+                if below { if eq { my <= avg } else { my < avg } }
+                else if eq { my >= avg } else { my > avg }
+            }
+        }
         "not_empty" => !matches!(val, CellValue::Empty),
         "is_empty"  =>  matches!(val, CellValue::Empty),
         // ROOT-078 (eval_hook) 已实现：expression 条件格式规则求值。
@@ -1005,7 +1218,10 @@ pub fn cond_matches_ctx(
         // 需要 workbook + evaluator 都提供才能求值；任一缺失（如
         // cond_matches() 无上下文旧调用路径）退化为不命中，不 panic。
         "expr" => {
-            match (workbook, evaluator, parts.get(1), sheet) {
+            // v332 ROOT-126: 公式里可能含区域引用 A2:H2，不能用 splitn 切出的
+            // parts[1]（会在区域冒号处被截断），取第一个冒号之后的全部内容。
+            let formula_full = condition.split_once(':').map(|(_, rest)| rest);
+            match (workbook, evaluator, formula_full, sheet) {
                 (Some(wb), Some(ev), Some(formula), Some(sh)) => {
                     eval_as_bool(ev, formula, wb, sh, cell_ctx, anchor_cell)
                 }
@@ -1201,6 +1417,8 @@ pub fn draw_floating_shape(
     // 形状几何单位是 pt,而 scale 只是位图倍数;与浮动图片一致,换成 pt→像素系数(含 96/72)。
     // 本函数仅 tile.rs 浮动形状渲染一处调用。
     // scroll_x_pt/scroll_y_pt 实际是逻辑像素(与浮动图片一致),位置先把 pt 换成像素再减。
+    // v327: 自身或所在组被隐藏(cNvPr hidden)的形状不渲染
+    if shape.hidden { return; }
     let pt2px = crate::tile_geometry::PT_TO_PX;
     let bitmap_scale = scale;
     let scale = scale * pt2px;
@@ -1374,6 +1592,42 @@ pub fn draw_floating_shape(
     // 成一个 Paragraph，见 collect_xlsx_shapes 的组装逻辑）。逐段落画，
     // 段落顶部起算的纵向偏移在 pt 空间累加后再乘 scale 换算成像素，
     // 与 roe-writer::render_shape_frame 的 WROOT-SHAPE-TEXT-01 做法一致。
+    // v324 ROOT-091: upright 且旋转 90/270 度时,文字不随形状转,
+    // 在旋转后的可视框(宽高对调、中心不变)内横排,换行宽度取 height_pt。
+    let upright_turn = shape.text_upright && is_quarter_turn(shape.rot);
+    // v327: bodyPr vert(1=顺时针90度,2=逆时针90度),仅支持形状自身未旋转
+    let vert_turn = shape.text_vert != 0 && shape.rot == 0.0 && !upright_turn;
+    let swapped = upright_turn || vert_turn;
+    let (text_wrap_w_pt, text_sx, text_sy, text_rotate) = if swapped {
+        let cx = sx + w_px / 2.0;
+        let cy = sy + h_px / 2.0;
+        let rt = if vert_turn {
+            let deg = if shape.text_vert == 2 { -90.0 } else { 90.0 };
+            Some(tiny_skia::Transform::from_rotate_at(deg, cx, cy))
+        } else { None };
+        (shape.height_pt, cx - h_px / 2.0, cy - w_px / 2.0, rt)
+    } else {
+        (shape.width_pt, sx, sy, rotate_transform)
+    };
+    // v327: bodyPr 内边距(左、上、右、下,pt):文字区从边框内侧开始
+    let [ol, ot, or_, ob] = shape.text_inset;
+    // 竖排时局部坐标系相对形状换轴:vert270 局部(左,上,右,下)=形状(下,左,上,右);vert=(上,右,下,左)
+    let [inset_l, inset_t, inset_r, inset_b] = if vert_turn {
+        if shape.text_vert == 2 { [ob, ol, ot, or_] } else { [ot, or_, ob, ol] }
+    } else { [ol, ot, or_, ob] };
+    let text_wrap_w_pt = (text_wrap_w_pt - inset_l - inset_r).max(1.0);
+    let text_sx = text_sx + inset_l * scale;
+    let text_sy = text_sy + inset_t * scale;
+    // 垂直居中:文字框高度(旋转后可视框高=width_pt;否则=height_pt)减文字总高的一半
+    let text_box_h_pt = (if swapped { shape.width_pt } else { shape.height_pt } - inset_t - inset_b).max(0.0);
+    let mut v_offset_px = 0.0f32;
+    if shape.text_anchor_ctr {
+        let total_pt: f32 = shape.text_content.iter()
+            .filter(|p| p.runs.iter().any(|r| !r.text.trim().is_empty()))
+            .map(|p| p.runs.iter().find_map(|r| r.font_size).unwrap_or(12.0) * 1.2)
+            .sum();
+        v_offset_px = ((text_box_h_pt - total_pt) / 2.0).max(0.0) * scale;
+    }
     if !shape.text_content.is_empty() {
         let mut y_cursor_pt = 0.0f32;
         for para in &shape.text_content {
@@ -1411,23 +1665,137 @@ pub fn draw_floating_shape(
             }
 
             let mut layout: parley::Layout<[u8; 4]> = builder.build(&text);
-            layout.break_all_lines(Some(shape.width_pt.max(1.0)));
-            layout.align(Alignment::Start, AlignmentOptions::default());
+            // v324: layout 为像素坐标(builder 缩放=scale.max(1.0)),换行/对齐宽度须同单位
+            layout.break_all_lines(Some((text_wrap_w_pt * scale.max(1.0)).max(1.0)));
+            let para_align = match para.alignment {
+                Some(roe_model::style::Alignment::Center) => Alignment::Center,
+                Some(roe_model::style::Alignment::Right) => Alignment::Right,
+                _ => Alignment::Start,
+            };
+            layout.align(para_align, AlignmentOptions::default());
 
             let mut pen = TinySkiaPen::new(pixmap);
-            if let Some(rt) = rotate_transform {
+            if let Some(rt) = text_rotate {
                 pen.set_transform(rt);
             }
             for line in layout.lines() {
                 let lm = line.metrics();
-                let draw_y = sy + y_cursor_pt * scale;
+                let draw_y = text_sy + v_offset_px + y_cursor_pt * scale;
                 for item in line.items() {
                     if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                        render_glyph_run(&glyph_run, &mut pen, sx, draw_y, brush);
+                        render_glyph_run(&glyph_run, &mut pen, text_sx, draw_y, brush);
                     }
                 }
                 y_cursor_pt += lm.line_height;
             }
         }
     }
+}
+
+/// v324 ROOT-091: rot(普通角度制)是否为 90 或 270 度
+pub fn is_quarter_turn(rot: f32) -> bool {
+    let r = ((rot % 360.0) + 360.0) % 360.0;
+    (r - 90.0).abs() < 0.01 || (r - 270.0).abs() < 0.01
+}
+
+#[cfg(test)]
+mod tests_v324_upright {
+    use super::is_quarter_turn;
+
+    #[test]
+    fn v324_is_quarter_turn() {
+        assert!(is_quarter_turn(90.0));
+        assert!(is_quarter_turn(270.0));
+        assert!(is_quarter_turn(-90.0));
+        assert!(!is_quarter_turn(0.0));
+        assert!(!is_quarter_turn(45.0));
+        assert!(!is_quarter_turn(180.0));
+    }
+}
+
+#[cfg(test)]
+mod tests_v332_cf_expr_colon {
+    use super::*;
+    use crate::formula_hook::FormulaEvaluator;
+    use roe_model::calc::{CellValue, Sheet, Workbook};
+    use std::cell::RefCell;
+
+    struct RecordingEvaluator {
+        seen: RefCell<Vec<String>>,
+    }
+    impl FormulaEvaluator for RecordingEvaluator {
+        fn evaluate(&self, formula: &str, _wb: &Workbook, _sh: &Sheet,
+                    _cell: Option<(u32, u32)>, _anchor: Option<(u32, u32)>) -> CellValue {
+            self.seen.borrow_mut().push(formula.to_string());
+            CellValue::Bool(true)
+        }
+    }
+
+    fn empty_wb() -> Workbook {
+        Workbook {
+            sheets: vec![],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        }
+    }
+
+    // v332 ROOT-126(tdf153767): expr 条件里的公式含区域引用 A2:H2,
+    // 条件串被 splitn(3, ':') 切断,求值器只收到 "AND(A2"。
+    #[test]
+    fn v332_expr_formula_keeps_range_colon() {
+        let wb = empty_wb();
+        let sh = Sheet::default();
+        let ev = RecordingEvaluator { seen: RefCell::new(vec![]) };
+        let hit = cond_matches_ctx(
+            &CellValue::Number(1.0), "expr:AND(A2:H2)",
+            Some(&sh), Some(&wb), Some(&ev), Some((1, 6)), Some((1, 0)),
+        );
+        assert!(hit, "求值器返回 true,规则应命中");
+        assert_eq!(ev.seen.borrow().as_slice(), &["AND(A2:H2)".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod tests_v332_symbol_font {
+    use super::*;
+
+    // v332 ROOT-128(tdf158802): ☺(U+263A) 在指定字体缺字形时,Parley 回退到
+    // 纯位图的 Noto Color Emoji,我们只画矢量轮廓,格子里什么都不画。
+    // 依赖本机有带轮廓的符号字体(DejaVu Sans)。
+    #[test]
+    fn v332_symbol_char_draws_ink() {
+        let mut fc = parley::FontContext::new();
+        let mut lc = parley::LayoutContext::new();
+        let mut buf = tiny_skia::Pixmap::new(120, 40).unwrap();
+        {
+            let mut pm = buf.as_mut();
+            draw_cell_text(
+                &mut fc, &mut lc, &mut pm, "\u{263A}",
+                0.0, 0.0, 100.0, 30.0,
+                0.0, 0.0, 0.0, 0.0,
+                1.0, 1.0, [0, 0, 0],
+                false, false, 12.0, "Futura Lt BT",
+                "left", "center", 100.0,
+            );
+        }
+        let ink = buf.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(ink > 0, "☺ 应画出墨迹像素,实际 0 个");
+    }
+}
+
+/// ROOT-128: 找出 U+2600–U+27BF 符号字符的字节区间(后接 U+FE0F 的 emoji 写法除外)。
+fn symbol_char_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut v = Vec::new();
+    for (i, c) in text.char_indices() {
+        if ('\u{2600}'..='\u{27BF}').contains(&c) {
+            let end = i + c.len_utf8();
+            if text[end..].starts_with('\u{FE0F}') {
+                continue;
+            }
+            v.push(i..end);
+        }
+    }
+    v
 }

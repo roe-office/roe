@@ -299,7 +299,7 @@ pub fn insert_shape(sheet: &mut Sheet, geometry: &str, x: f32, y: f32, w: f32, h
     let geo = parse_shape_geometry(geometry, w, h)?;
     let fill = parse_fill_hex(fill)?;
     let id = alloc_object_id(sheet);
-    sheet.floating_shapes.push(crate::calc::FloatingShape { stroke: None,
+    sheet.floating_shapes.push(crate::calc::FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
         id, x_pt: x, y_pt: y, width_pt: w, height_pt: h, rot: 0.0, flip_v: false,
         geometry: geo, fill, text_content: Vec::new(),
     });
@@ -311,7 +311,7 @@ pub fn insert_textbox(sheet: &mut Sheet, x: f32, y: f32, w: f32, h: f32, text: &
     check_rect(x, y, w, h)?;
     check_text(text)?;
     let id = alloc_object_id(sheet);
-    sheet.floating_shapes.push(crate::calc::FloatingShape { stroke: None,
+    sheet.floating_shapes.push(crate::calc::FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
         id, x_pt: x, y_pt: y, width_pt: w, height_pt: h, rot: 0.0, flip_v: false,
         geometry: crate::common::ShapeGeometry::Rect,
         fill: Some(crate::common::FillStyle::Solid(crate::common::Color { r: 255, g: 255, b: 255, a: 255 })),
@@ -381,7 +381,7 @@ mod tests {
             id: 0, data_base64: String::new(), mime: "image/png".into(),
             width_pt: 100.0, height_pt: 50.0, x_pt: 10.0, y_pt: 20.0, rot: 0.0, hidden: false,
         });
-        sh.floating_shapes.push(FloatingShape { stroke: None,
+        sh.floating_shapes.push(FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
             id: 0, x_pt: 1.0, y_pt: 2.0, width_pt: 30.0, height_pt: 40.0, rot: 90.0, flip_v: false,
             geometry: ShapeGeometry::Ellipse, fill: None, text_content: vec![],
         });
@@ -476,7 +476,7 @@ mod delete_tests {
             id: 0, data_base64: String::new(), mime: "image/png".into(),
             width_pt: 10.0, height_pt: 10.0, x_pt: 0.0, y_pt: 0.0, rot: 0.0, hidden: false,
         });
-        sh.floating_shapes.push(FloatingShape { stroke: None,
+        sh.floating_shapes.push(FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
             id: 0, x_pt: 1.0, y_pt: 2.0, width_pt: 30.0, height_pt: 40.0, rot: 0.0, flip_v: false,
             geometry: ShapeGeometry::Ellipse, fill: None, text_content: vec![],
         });

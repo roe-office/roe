@@ -32,3 +32,12 @@ pub fn open_calc_for_test(path: &str) -> Result<roe_model::calc::Workbook, Strin
         _ => Err("not a calc doc".to_string()),
     }
 }
+
+/// 统一的出图渲染器构造:一律注入 CachedEvaluator,与产品路径
+/// (export_image.rs / tile.rs)同源。expression 条件格式规则没有求值器
+/// 会一律不命中(v347 发现),所以示例和测试出图都应走这里,
+/// 不要再直接 CalcTileRenderer::new。
+pub fn new_renderer<'a>(wb: &'a roe_model::calc::Workbook) -> roe_core::tile::CalcTileRenderer<'a> {
+    let evaluator = Box::new(roe_calc::CachedEvaluator::new(wb));
+    roe_core::tile::CalcTileRenderer::new(wb).with_formula_evaluator(evaluator)
+}

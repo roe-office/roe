@@ -6,7 +6,6 @@ edition = "2021"
 [dependencies]
 roe-core   = { path = "../roe-core" }
 roe-model  = { path = "../roe-model" }
-cosmic-text = { workspace = true }
 parley      = { workspace = true }
 taffy       = { version = "0.10", default-features = false, features = ["std", "float_layout"] }
 skrifa      = { workspace = true }

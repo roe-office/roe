@@ -528,6 +528,34 @@ pub extern "C" fn roe_impress_master_set_background(handle: u64, master_idx: u32
     .is_some()
 }
 
+/// v377: 按填充 JSON 设置母版/版式背景(solid/gradient/pattern/texture/none)。
+#[no_mangle]
+pub extern "C" fn roe_impress_master_set_background_json(handle: u64, master_idx: u32, layout_idx: i32, json: *const c_char) -> bool {
+    let json = if json.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(json) }.to_string_lossy().trim().to_string()
+    };
+    v320i_run(handle, "roe_impress_master_set_background_json", |p| {
+        let fill = crate::impress_geometry::parse_fill_json_v377(&json)?;
+        let m = p
+            .master_slides
+            .get_mut(master_idx as usize)
+            .ok_or_else(|| format!("master_idx={master_idx} out of range"))?;
+        if layout_idx < 0 {
+            m.background = fill;
+        } else {
+            let l = m
+                .layouts
+                .get_mut(layout_idx as usize)
+                .ok_or_else(|| format!("layout_idx={layout_idx} out of range"))?;
+            l.background = fill;
+        }
+        Ok(())
+    })
+    .is_some()
+}
+
 fn v320i_detect_mime(data: &[u8], mime: *const c_char) -> Result<String, String> {
     if !mime.is_null() {
         let s = unsafe { std::ffi::CStr::from_ptr(mime) }.to_string_lossy().to_string();

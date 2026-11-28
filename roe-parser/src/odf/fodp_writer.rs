@@ -1466,7 +1466,7 @@ exp_texts={exp_texts:?}"
         // shapes，全 clean（无 table/chart/group/roundrect/triangle），
         // 全 text shape，基线样本。
         run_real_file_roundtrip_odp(
-            "/home/yong/Projects/roe/test_samples/curated/odp/small__sd_data_odp__numfmt.odp",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/odp/small__sd_data_odp__numfmt.odp"),
         );
     }
 
@@ -1476,7 +1476,7 @@ exp_texts={exp_texts:?}"
         // parser 读回后归 Empty）不会导致 write/reparse 崩溃或其余
         // 文字内容丢失。
         run_real_file_roundtrip_odp(
-            "/home/yong/Projects/roe/test_samples/curated/odp/large__sd_tiledrendering_data__tdf104405.fodp",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/curated/odp/large__sd_tiledrendering_data__tdf104405.fodp"),
         );
     }
 }

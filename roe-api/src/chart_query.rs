@@ -209,7 +209,7 @@ pub(crate) fn chart_config_json(chart: &roe_model::impress::ChartModel) -> Strin
     let x_label_json = serde_json::to_string(&chart.x_axis_label).unwrap_or_else(|_| "\"\"".to_string());
     let y_label_json = serde_json::to_string(&chart.y_axis_label).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "{{\"id\":{},\"kind\":\"{}\",\"title\":{},\"x_pt\":{:.2},\"y_pt\":{:.2},\"width_pt\":{:.2},\"height_pt\":{:.2},\"show_legend\":{},\"show_grid\":{},\"x_axis_label\":{},\"y_axis_label\":{},\"border_color\":\"{}\",\"border_width\":{:.2},\"grouping\":\"{}\",\"show_val\":{},\"gap_width_pct\":{},\"overlap_pct\":{},\"hole_size_pct\":{},\"default_gap_width_pct\":{},\"default_overlap_pct\":{},\"default_hole_size_pct\":{},\"legend_pos\":{}}}",
+        "{{\"id\":{},\"kind\":\"{}\",\"title\":{},\"x_pt\":{:.2},\"y_pt\":{:.2},\"width_pt\":{:.2},\"height_pt\":{:.2},\"show_legend\":{},\"show_grid\":{},\"x_axis_label\":{},\"y_axis_label\":{},\"border_color\":\"{}\",\"border_width\":{:.2},\"grouping\":\"{}\",\"show_val\":{},\"gap_width_pct\":{},\"overlap_pct\":{},\"hole_size_pct\":{},\"default_gap_width_pct\":{},\"default_overlap_pct\":{},\"default_hole_size_pct\":{},\"legend_pos\":{},\"source\":{}}}",
         chart.id, kind_str, title_json, chart.x_pt, chart.y_pt, chart.width_pt, chart.height_pt,
         chart.show_legend, chart.show_grid, x_label_json, y_label_json,
         color_to_hex(&chart.border_color), chart.border_width,
@@ -224,7 +224,8 @@ pub(crate) fn chart_config_json(chart: &roe_model::impress::ChartModel) -> Strin
             Some(roe_model::impress::LegendPos::Left) => "\"Left\"",
             Some(roe_model::impress::LegendPos::Right) => "\"Right\"",
             None => "null",
-        }
+        },
+        serde_json::to_string(&chart.source).unwrap_or_else(|_| "null".to_string())
     )
 }
 
@@ -633,6 +634,56 @@ pub extern "C" fn roe_calc_get_object(handle: u64, sheet_idx: u32, object_id: u6
     }
 }
 
+/// 透视图字段按钮的命中矩形与业务描述(前台点击用)。
+/// 返回 JSON 数组 `[{"zone","field_name","source_idx","selected","filtered","x","y","w","h"}, ...]`,
+/// x/y/w/h 为逻辑 px,相对图左上角(与 width_pt*96/72 同坐标系)。
+/// 非透视图或查不到透视表返回 `[]`;句柄/sheet/chart_id 无效返回 null(详情见 roe_last_error_message)。
+/// scale 必须与出 tile 时使用的缩放一致(取整口径同源)。字符串由调用方 roe_free_string 释放。
+#[no_mangle]
+pub extern "C" fn roe_get_pivot_chart_buttons(handle: u64, sheet_idx: u32, chart_id: u64, scale: f32) -> *mut c_char {
+    let result = handle::with_entry(handle, |entry| -> Result<String, String> {
+        let RoeDocument::Calc(wb) = &entry.doc else {
+            return Err("非 Calc 文档".to_string());
+        };
+        let sheet = wb
+            .sheets
+            .get(sheet_idx as usize)
+            .ok_or_else(|| format!("sheet_idx={sheet_idx} 越界"))?;
+        let chart = find_chart(sheet, chart_id).ok_or_else(|| format!("chart_id={chart_id} 不存在"))?;
+        let Some((b, specs)) = roe_core::chart_pivot_buttons::pivot_chart_button_specs(wb, chart) else {
+            return Ok("[]".to_string());
+        };
+        let hits = roe_core::chart_pivot_buttons::hits_for_chart(chart, scale, &b);
+        let mut arr: Vec<serde_json::Value> = Vec::new();
+        for (h, sp) in hits.iter().zip(specs.iter()) {
+            // 两边同序生成;口径不一致时宁可丢弃也不错配
+            if h.zone != sp.zone || h.label != sp.field_name {
+                continue;
+            }
+            arr.push(serde_json::json!({
+                "zone": h.zone.as_str(),
+                "field_name": sp.field_name,
+                "source_idx": sp.source_idx,
+                "selected": sp.selected,
+                "filtered": sp.filtered,
+                "x": h.x, "y": h.y, "w": h.w, "h": h.h,
+            }));
+        }
+        serde_json::to_string(&arr).map_err(|e| e.to_string())
+    });
+    match result {
+        None => {
+            set_last_error("roe_get_pivot_chart_buttons: 无效句柄");
+            std::ptr::null_mut()
+        }
+        Some(Err(msg)) => {
+            set_last_error(format!("roe_get_pivot_chart_buttons: {msg}"));
+            std::ptr::null_mut()
+        }
+        Some(Ok(j)) => json_to_cstring(j, "roe_get_pivot_chart_buttons"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -937,5 +988,48 @@ mod chart_config_parity_tests {
         for k in keys {
             assert_eq!(c[k], r[k], "字段 {k} 两边不一致: C-ABI={} Rhai={}", c[k], r[k]);
         }
+    }
+
+    /// source 往返:设置 -> 读回对象;超限被拒且原绑定不变;清除 -> null;Rhai 与 C-ABI 读回一致。
+    #[test]
+    fn cabi_source_roundtrip_limits_and_rhai_agree() {
+        use super::roe_set_chart_style;
+        let h = crate::document::new_document_impl(2);
+        assert!(h != 0);
+        let cj = r#"{"kind":"Bar","x_labels":["A"],"series":[{"name":"s","data":[1]}],"width_pt":100,"height_pt":60}"#;
+        let run = |script: String| match crate::script::execute_script_impl(h, &script, None) {
+            Some(Ok((_, _, ret))) => ret,
+            other => panic!("unexpected: {:?}", other.map(|r| r.map(|(_, _, v)| v))),
+        };
+        let id = run(format!("insert_chart(0, 0, 0, `{cj}`)")).as_i64().unwrap();
+        let set = |s: &str| {
+            let c = std::ffi::CString::new(s).unwrap();
+            roe_set_chart_style(h, 0, id as u64, c.as_ptr())
+        };
+        let get = || -> serde_json::Value {
+            let raw = take(roe_get_chart_config(h, 0, id as u64));
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("非法 JSON: {e}\n{raw}"))
+        };
+        assert!(get()["source"].is_null());
+
+        let ok = r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":2,"header_row":true,"cat_col":true}}"#;
+        assert!(set(ok));
+        let bound = get()["source"].clone();
+        assert_eq!(bound["r2"], 3);
+        assert_eq!(bound["c2"], 2);
+
+        // Rhai 读回的 source 与 C-ABI 一致
+        let r_ret = run(format!("get_chart_config(0, {id})"));
+        let r: serde_json::Value = serde_json::from_str(r_ret.as_str().unwrap()).unwrap();
+        assert_eq!(r["source"], bound, "Rhai 与 C-ABI 的 source 不一致");
+
+        // 超限(501 数据行 / 14 列)与非法区域被拒,原绑定不变
+        assert!(!set(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":501,"c2":2,"header_row":false}}"#));
+        assert!(!set(r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":13}}"#));
+        assert!(!set(r#"{"source":{"sheet":0,"r1":5,"c1":0,"r2":3,"c2":2}}"#));
+        assert_eq!(get()["source"], bound, "被拒后绑定必须保持不变");
+
+        assert!(set(r#"{"source":null}"#));
+        assert!(get()["source"].is_null());
     }
 }

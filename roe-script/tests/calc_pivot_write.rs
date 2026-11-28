@@ -136,3 +136,54 @@ fn set_sort_desc_then_asc_and_rejects_page_field() {
     assert!(r.starts_with("err:"), "{r}");
     assert_eq!(dirty, 0);
 }
+
+#[test]
+fn slicer_lifecycle_via_rhai() {
+    let mut wb = with_pivot();
+    let e = engine();
+    // 插入:返回 ok:<id>
+    let (r, _) = run(&mut wb, &e, r#"slicer_insert(1, "Region", 600.0, 40.0, 140.0, 200.0)"#);
+    assert!(r.starts_with("ok:"), "{r}");
+    let id: i64 = r[3..].parse().unwrap();
+    // 清单含该切片器
+    let (l, _) = run(&mut wb, &e, "slicer_list(1)");
+    assert!(l.contains("Region"), "{l}");
+    // 候选项:East/West 都在且全选
+    let (it, _) = run(&mut wb, &e, &format!("slicer_items(1, {id})"));
+    assert!(it.contains("East") && it.contains("West"), "{it}");
+    // 设置选中集:改变筛选并标脏
+    let (s, dirty) = run(&mut wb, &e, &format!(r#"slicer_set_selection(1, {id}, `["East"]`)"#));
+    assert_eq!(s, "ok");
+    assert!(dirty > 0, "改筛选必须标脏");
+    assert_eq!(wb.sheets[1].pivot.as_ref().unwrap().field_filters.get("Region"), Some(&vec!["East".to_string()]));
+    // 移动缩放 + 改标题
+    let (s, _) = run(&mut wb, &e, &format!("slicer_set_rect(1, {id}, 10.0, 20.0, 150.0, 180.0)"));
+    assert_eq!(s, "ok");
+    let (s, _) = run(&mut wb, &e, &format!(r#"slicer_set_caption(1, {id}, "区域")"#));
+    assert_eq!(s, "ok");
+    let sl = &wb.sheets[1].pivot.as_ref().unwrap().slicers[0];
+    assert_eq!((sl.x, sl.y, sl.w, sl.h), (10.0, 20.0, 150.0, 180.0));
+    assert_eq!(sl.caption.as_deref(), Some("区域"));
+    // 删除:筛选保持不变
+    let (s, _) = run(&mut wb, &e, &format!("slicer_delete(1, {id})"));
+    assert_eq!(s, "ok");
+    let m = wb.sheets[1].pivot.as_ref().unwrap();
+    assert!(m.slicers.is_empty());
+    assert_eq!(m.field_filters.get("Region"), Some(&vec!["East".to_string()]), "删除切片器不动筛选");
+}
+
+#[test]
+fn slicer_errors_via_rhai() {
+    let mut wb = with_pivot();
+    let e = engine();
+    for script in [
+        r#"slicer_insert(0, "Region", 0.0, 0.0, 100.0, 100.0)"#,   // 非透视 sheet
+        r#"slicer_insert(1, "Sales", 0.0, 0.0, 100.0, 100.0)"#,    // 值字段
+        r#"slicer_delete(1, 999)"#,                                // 不存在的 id
+        r#"slicer_set_rect(1, 1, 0.0, 0.0, 0.0, 10.0)"#,           // w<=0
+        r#"slicer_set_selection(1, -1, `[]`)"#,                    // 非法 id
+    ] {
+        let (r, _) = run(&mut wb, &e, script);
+        assert!(r.starts_with("err:"), "{script} -> {r}");
+    }
+}

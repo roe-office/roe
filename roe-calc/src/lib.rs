@@ -35,6 +35,11 @@ impl CalcEngine {
         self.dag.mark_dirty(id);
     }
 
+    /// 区间被清空:只通知图中已有的节点(不新建节点),其依赖格随之标脏。
+    pub fn notify_range_cleared(&mut self, sheet: u32, r1: u32, c1: u32, r2: u32, c2: u32) {
+        self.dag.mark_dirty_in_rect(sheet, r1, c1, r2, c2);
+    }
+
     /// 触发全量重算，返回每个公式单元格的求值结果。
     /// 只算不写回——调用方若想让求值结果反映到 workbook.cells，
     /// 需要自己遍历返回值写回，或者直接用 [`Self::recalc_and_apply`]。

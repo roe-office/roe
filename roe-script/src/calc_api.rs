@@ -25,6 +25,13 @@ thread_local! {
     /// P0-b:本次脚本执行是否发生过行列结构编辑(插/删行列)。
     /// DAG 按位置存储,结构编辑后旧边与缓存全部错位,调用方据此丢弃引擎并全量重算。
     static STRUCT_EDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// clear_range / replace_cells 实际改动格的紧致包围盒 (sheet, r1, c1, r2, c2),供调用方通知依赖图(只标图中已有节点)。
+    static CLEARED_RANGES: RefCell<Vec<(usize, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 取走本次脚本执行中 clear_range 记录的"实际清空区域"。
+pub fn take_cleared_ranges() -> Vec<(usize, u32, u32, u32, u32)> {
+    CLEARED_RANGES.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// 取走并清除"发生过结构编辑"标志。
@@ -46,6 +53,7 @@ where F: FnOnce() {
     WORKBOOK.with(|cell| { *cell.borrow_mut() = Some(wb as *mut Workbook); });
     DIRTY.with(|d| d.borrow_mut().clear());
     STRUCT_EDIT.with(|f| f.set(false));
+    CLEARED_RANGES.with(|c| c.borrow_mut().clear());
     f();
     WORKBOOK.with(|cell| { *cell.borrow_mut() = None; });
     DIRTY.with(|d| std::mem::take(&mut *d.borrow_mut()))
@@ -177,6 +185,73 @@ const CALC_MAX_ROW: i64 = 1_048_576;
 const CALC_MAX_COL: i64 = 16384;
 fn calc_row_ok(r: i64) -> bool { r >= 0 && r < CALC_MAX_ROW }
 fn calc_col_ok(c: i64) -> bool { c >= 0 && c < CALC_MAX_COL }
+
+// ── 查找/替换支撑:Excel 通配符(* 任意串, ? 任意单字符, ~ 转义) ──
+#[derive(Clone, Copy, PartialEq)]
+enum WcTok { Lit(char), Any, Star }
+
+fn wc_norm_char(c: char, match_case: bool) -> char {
+    if match_case { c } else { c.to_lowercase().next().unwrap_or(c) }
+}
+
+fn wc_norm(s: &str, match_case: bool) -> Vec<char> {
+    s.chars().map(|c| wc_norm_char(c, match_case)).collect()
+}
+
+fn wc_compile(pat: &str, match_case: bool) -> Vec<WcTok> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '~' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            if n == '*' || n == '?' || n == '~' {
+                out.push(WcTok::Lit(wc_norm_char(n, match_case)));
+                i += 2;
+                continue;
+            }
+        }
+        match c {
+            '*' => out.push(WcTok::Star),
+            '?' => out.push(WcTok::Any),
+            _ => out.push(WcTok::Lit(wc_norm_char(c, match_case))),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 从 text[ti..] 起匹配 toks[pi..],返回匹配结束位置(星号取最短)。must_end=true 要求匹配到文本末尾。
+fn wc_m(toks: &[WcTok], text: &[char], ti: usize, pi: usize, must_end: bool) -> Option<usize> {
+    if pi == toks.len() {
+        return if !must_end || ti == text.len() { Some(ti) } else { None };
+    }
+    match toks[pi] {
+        WcTok::Lit(c) => {
+            if ti < text.len() && text[ti] == c { wc_m(toks, text, ti + 1, pi + 1, must_end) } else { None }
+        }
+        WcTok::Any => {
+            if ti < text.len() { wc_m(toks, text, ti + 1, pi + 1, must_end) } else { None }
+        }
+        WcTok::Star => {
+            for k in ti..=text.len() {
+                if let Some(e) = wc_m(toks, text, k, pi + 1, must_end) { return Some(e); }
+            }
+            None
+        }
+    }
+}
+
+/// 子串查找:从 from 起找第一个非空匹配,返回 (起, 止)(字符下标)。
+fn wc_find(toks: &[WcTok], text: &[char], from: usize) -> Option<(usize, usize)> {
+    for s in from..text.len() {
+        if let Some(e) = wc_m(toks, text, s, 0, false) {
+            if e > s { return Some((s, e)); }
+        }
+    }
+    None
+}
 
 fn with_wb<R, F: FnOnce(&mut Workbook) -> R>(f: F) -> Option<R> {
     WORKBOOK.with(|cell| {
@@ -354,6 +429,103 @@ fn names_list_json(wb: &roe_model::calc::Workbook) -> String {
     serde_json::Value::Array(arr).to_string()
 }
 
+/// 图表数据源随插/删行列平移。None = 应解绑(整段被删、分类列/表头行被删、收缩后不足以成图)。
+fn shift_chart_source(
+    src: &roe_model::impress::ChartSource,
+    edit_sheet: usize,
+    axis: roe_calc::ref_shift::Axis,
+    at0: u32,
+    count: i64,
+) -> Option<roe_model::impress::ChartSource> {
+    use roe_calc::ref_shift::{shift_span, Axis};
+    // 透视图的区域字段是占位值,不平移、不解绑
+    if src.pivot.is_some() { return Some(src.clone()); }
+    if src.sheet as usize != edit_sheet || count == 0 {
+        return Some(src.clone());
+    }
+    let (lo, hi) = match axis { Axis::Row => (src.r1, src.r2), Axis::Col => (src.c1, src.c2) };
+    let (nlo, nhi) = shift_span(lo, hi, at0, count, axis)?;
+    if count < 0 {
+        let end = at0.saturating_add((-count) as u32);
+        let first_deleted = lo >= at0 && lo < end;
+        match axis {
+            Axis::Col if src.cat_col && first_deleted => return None,
+            Axis::Row if src.header_row && first_deleted => return None,
+            _ => {}
+        }
+    }
+    let mut s = src.clone();
+    match axis {
+        Axis::Row => { s.r1 = nlo; s.r2 = nhi; }
+        Axis::Col => { s.c1 = nlo; s.c2 = nhi; }
+    }
+    if s.c2 <= s.c1 { return None; }
+    let min_rows = if s.header_row { 1 } else { 0 };
+    if s.r2 < s.r1 + min_rows { return None; }
+    Some(s)
+}
+
+#[cfg(test)]
+mod shift_src_tests {
+    use super::shift_chart_source;
+    use roe_calc::ref_shift::Axis;
+    use roe_model::impress::ChartSource;
+
+    #[test]
+    fn pivot_source_is_never_shifted_or_unbound() {
+        let mut s = src();
+        s.pivot = Some("PivotTable1".to_string());
+        let got = shift_chart_source(&s, 0, Axis::Col, 0, -1);
+        assert_eq!(got, Some(s.clone()));
+    }
+
+    fn src() -> ChartSource {
+        ChartSource { sheet: 0, r1: 0, c1: 0, r2: 4, c2: 3, header_row: true, cat_col: true, pivot: None }
+    }
+    #[test]
+    fn delete_middle_col_shrinks() {
+        let s = shift_chart_source(&src(), 0, Axis::Col, 2, -1).unwrap();
+        assert_eq!((s.c1, s.c2), (0, 2));
+    }
+    #[test]
+    fn delete_last_col_shrinks() {
+        let s = shift_chart_source(&src(), 0, Axis::Col, 3, -1).unwrap();
+        assert_eq!((s.c1, s.c2), (0, 2));
+    }
+    #[test]
+    fn delete_first_col_unbinds() {
+        assert!(shift_chart_source(&src(), 0, Axis::Col, 0, -1).is_none());
+    }
+    #[test]
+    fn delete_all_data_cols_unbinds() {
+        assert!(shift_chart_source(&src(), 0, Axis::Col, 1, -3).is_none());
+    }
+    #[test]
+    fn insert_col_inside_grows() {
+        let s = shift_chart_source(&src(), 0, Axis::Col, 1, 1).unwrap();
+        assert_eq!((s.c1, s.c2), (0, 4));
+    }
+    #[test]
+    fn insert_col_before_shifts() {
+        let mut a = src(); a.c1 = 2; a.c2 = 4;
+        let s = shift_chart_source(&a, 0, Axis::Col, 0, 1).unwrap();
+        assert_eq!((s.c1, s.c2), (3, 5));
+    }
+    #[test]
+    fn other_sheet_untouched() {
+        let s = shift_chart_source(&src(), 1, Axis::Col, 0, -1).unwrap();
+        assert_eq!(s, src());
+    }
+    #[test]
+    fn rows_header_and_tail() {
+        assert!(shift_chart_source(&src(), 0, Axis::Row, 0, -1).is_none());
+        let s = shift_chart_source(&src(), 0, Axis::Row, 4, -1).unwrap();
+        assert_eq!((s.r1, s.r2), (0, 3));
+        let s = shift_chart_source(&src(), 0, Axis::Row, 2, 1).unwrap();
+        assert_eq!((s.r1, s.r2), (0, 5));
+    }
+}
+
 /// P0-a:结构编辑后,按 ref_shift 规则改写全部 sheet 的公式引用。
 /// 必须在单元格数据平移之后调用(公式格自身已在新位置)。
 fn rewrite_formulas_for_edit(
@@ -376,6 +548,14 @@ fn rewrite_formulas_for_edit(
                         }
                     }
                 }
+            }
+        }
+    }
+    // 图表数据源随结构编辑平移(覆盖所有 sheet 上的图表,含跨表引用)
+    for sh in wb.sheets.iter_mut() {
+        for ch in sh.floating_charts.iter_mut() {
+            if let Some(src) = ch.source.take() {
+                ch.source = shift_chart_source(&src, edit_sheet_idx, axis, at0, count);
             }
         }
     }
@@ -526,7 +706,7 @@ pub(crate) const CF_RANGE_EXAMPLE: &str = r##"{"sheet":"Sheet1","start":[0,0],"e
 pub(crate) const CF_KIND_EXAMPLE: &str = r##"{"ColorScale":{"min_type":"min","min_value":null,"min_color":"#F8696B","mid":null,"max_type":"max","max_value":null,"max_color":"#63BE7B"}}"##;
 
 pub(crate) const CHART_KINDS: &[&str] = &[
-    "Bar", "HorizontalBar", "Line", "Pie", "Scatter", "Radar", "Area", "Doughnut",
+    "Bar", "HorizontalBar", "Line", "Pie", "Scatter", "Radar", "Area", "Doughnut", "Stock",
 ];
 pub(crate) const CHART_EXAMPLE: &str = r##"{"kind":"Bar","title":"销量","x_labels":["A","B"],"series":[{"name":"s1","data":[1,2]}]}"##;
 /// insert_chart 的可选字段名(与 insert_chart 实际读取的键一一对应,测试会校验)。
@@ -643,6 +823,7 @@ fn parse_chart_spec(val: &serde_json::Value) -> Result<(
         "Radar" => roe_model::impress::ChartKind::Radar,
         "Area" => roe_model::impress::ChartKind::Area,
         "Doughnut" => roe_model::impress::ChartKind::Doughnut,
+        "Stock" => roe_model::impress::ChartKind::Stock,
         other => return Err(err(format!(
             "kind={:?} 不合法,合法值(区分大小写): {}", other, CHART_KINDS.join(", ")))),
     };
@@ -693,6 +874,25 @@ fn parse_chart_spec(val: &serde_json::Value) -> Result<(
                     "series[{}].data[{}]={} 不是数字(字符串数字如 \"12\" 不行,请写 12)", i, j, v))),
             }
         }
+        // 可选数值数组(气泡图的 x_values / sizes):元素必须是数字
+        let opt_nums = |key: &str| -> Result<Option<Vec<f64>>, Box<rhai::EvalAltResult>> {
+            match so.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Array(a)) => {
+                    let mut out = Vec::with_capacity(a.len());
+                    for (j, v) in a.iter().enumerate() {
+                        match v.as_f64() {
+                            Some(f) => out.push(f),
+                            None => return Err(err(format!("series[{}].{}[{}]={} 不是数字", i, key, j, v))),
+                        }
+                    }
+                    Ok(Some(out))
+                }
+                Some(other) => Err(err(format!("series[{}].{} 必须是数字数组,收到 {}", i, key, other))),
+            }
+        };
+        let x_values = opt_nums("x_values")?;
+        let sizes = opt_nums("sizes")?;
         let color = match so.get("color") {
             None | Some(Value::Null) => None,
             Some(Value::String(c)) => Some(parse_hex_color_local(c).ok_or_else(|| {
@@ -705,7 +905,7 @@ fn parse_chart_spec(val: &serde_json::Value) -> Result<(
             data,
             color,
             as_line: so.get("as_line").and_then(|v| v.as_bool()).unwrap_or(false),
-            trendline: so.get("trendline").and_then(|v| v.as_bool()).unwrap_or(false), x_values: None, sizes: None,
+            trendline: so.get("trendline").and_then(|v| v.as_bool()).unwrap_or(false), x_values, sizes,
         });
     }
     Ok((kind, title, x_labels, series))
@@ -905,6 +1105,10 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
             if sheet_name_referenced(wb, i, &old, true) {
                 return format!("err:sheet「{}」被公式/名称/图表/条件格式/数据验证引用,改名会弄断引用,已拒绝", old);
             }
+            if wb.sheets.iter().enumerate().any(|(j, sh)| j != i
+                && sh.pivot.as_ref().map_or(false, |p| p.source_sheet.to_lowercase() == old.to_lowercase())) {
+                return format!("err:sheet「{}」是某个透视表的数据源,改名会弄断引用,已拒绝", old);
+            }
             wb.sheets[i].name = name.clone();
             mark_struct_edit();
             "ok".to_string()
@@ -921,7 +1125,20 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
             if sheet_name_referenced(wb, i, &name, false) {
                 return format!("err:sheet「{}」被其它 sheet 的公式/名称/图表等引用,删除会弄断引用,已拒绝", name);
             }
+            let lname = name.to_lowercase();
+            if wb.sheets.iter().enumerate().any(|(j, sh)| j != i && (
+                sh.floating_charts.iter().any(|c| c.source.as_ref().map_or(false, |x| x.pivot.is_none() && x.sheet as usize == i))
+                || sh.pivot.as_ref().map_or(false, |p| p.source_sheet.to_lowercase() == lname))) {
+                return format!("err:sheet「{}」是图表或透视表的数据源,删除会弄断引用,已拒绝", name);
+            }
             wb.sheets.remove(i);
+            for sh in wb.sheets.iter_mut() {
+                for c in sh.floating_charts.iter_mut() {
+                    if let Some(src) = c.source.as_mut() {
+                        if src.pivot.is_none() && src.sheet as usize > i { src.sheet -= 1; }
+                    }
+                }
+            }
             mark_struct_edit();
             "ok".to_string()
         }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
@@ -983,6 +1200,7 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
     }, true;
 
     // 能力自省:各 sheet 的名称、已用范围(0 起的最大行/列索引,空串/Empty 不算)与前 3 行预览。
+    // max_row/max_col 是 0 起的最大下标,不是行数;row_count/col_count = 下标+1(空表为 0);Excel 行号 = 下标+1。
     fn "inspect_workbook" => || -> String {
         with_wb(|wb| {
             let mut sheets_json: Vec<serde_json::Value> = Vec::new();
@@ -1023,6 +1241,8 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
                     "name": sheet.name,
                     "empty": empty,
                     "max_row": max_row,
+                    "row_count": max_row.map_or(0, |m| m + 1),
+                    "col_count": max_col.map_or(0, |m| m + 1),
                     "max_col": max_col,
                     "cols_truncated": max_col.map_or(false, |m| m > 19),
                     "top_rows": top_rows,
@@ -1091,6 +1311,145 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
         Ok(())
     }, false;
 
+    // clear_range(sheet, r1, c1, r2, c2):清空区间内已有数据(只处理已存在的列/block,
+    // 不创建新块)。写入后标脏(起点+终点),使 execute_script 压撤销快照、触发重算。
+    fn "clear_range" => |sheet: i64, r1: i64, c1: i64, r2: i64, c2: i64| -> String {
+        if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 { return "err:区域非法".to_string(); }
+        if !calc_row_ok(r2) || !calc_col_ok(c2) { return "err:区域越界".to_string(); }
+        let res = with_wb(|wb| {
+            let Some(s) = wb.sheets.get_mut(sheet as usize) else { return "err:sheet 越界".to_string(); };
+            let (r1u, r2u) = (r1 as u32, r2 as u32);
+            let (c1u, c2u) = (c1 as u32, c2 as u32);
+            let mut bbox: Option<(u32, u32, u32, u32)> = None;
+            for (c, col_data) in s.cells.cols.iter_mut() {
+                if *c < c1u || *c > c2u { continue; }
+                for block in col_data.blocks.iter_mut() {
+                    let start = block.start_row;
+                    for (i, v) in block.values.iter_mut().enumerate() {
+                        let r = start + i as u32;
+                        if r >= r1u && r <= r2u && !matches!(v, CellValue::Empty) {
+                            *v = CellValue::Empty;
+                            bbox = Some(match bbox {
+                                None => (r, *c, r, *c),
+                                Some((a, b, d, e)) => (a.min(r), b.min(*c), d.max(r), e.max(*c)),
+                            });
+                        }
+                    }
+                }
+            }
+            // 只有真正清掉了内容才标脏:空删不压撤销快照;两角标脏保证快照与视口刷新,
+            // 区间内部格子的依赖刷新由 CLEARED_RANGES 通知依赖图。
+            if let Some((a, b, d, e)) = bbox {
+                CLEARED_RANGES.with(|x| x.borrow_mut().push((sheet as usize, a, b, d, e)));
+                mark_dirty(sheet as usize, a, b);
+                mark_dirty(sheet as usize, d, e);
+            }
+            "ok".to_string()
+        }).unwrap_or_else(|| "err:无打开的工作簿".to_string());
+        res
+    }, false;
+
+    // find_cells(sheet, r1, c1, r2, c2, pattern, match_case, whole_cell):只读。
+    // 在区间内按显示文本查找(公式格按计算结果),支持 Excel 通配符 * ? ~。
+    // 返回 JSON {"ok":true,"count":N,"truncated":bool,"cells":[[行,列],...]},行优先排序,最多 10000 个。
+    fn "find_cells" => |sheet: i64, r1: i64, c1: i64, r2: i64, c2: i64, pattern: String, match_case: bool, whole_cell: bool| -> String {
+        if pattern.is_empty() { return "err:查找内容为空".to_string(); }
+        if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 { return "err:区域非法".to_string(); }
+        if !calc_row_ok(r2) || !calc_col_ok(c2) { return "err:区域越界".to_string(); }
+        let toks = wc_compile(&pattern, match_case);
+        with_wb(|wb| {
+            let Some(s) = wb.sheets.get(sheet as usize) else { return "err:sheet 越界".to_string(); };
+            let (r1u, r2u, c1u, c2u) = (r1 as u32, r2 as u32, c1 as u32, c2 as u32);
+            let mut hits: Vec<(u32, u32)> = Vec::new();
+            for (c, col_data) in s.cells.cols.iter() {
+                if *c < c1u || *c > c2u { continue; }
+                for block in col_data.blocks.iter() {
+                    for (i, v) in block.values.iter().enumerate() {
+                        let r = block.start_row + i as u32;
+                        if r < r1u || r > r2u { continue; }
+                        if matches!(v, CellValue::Empty) { continue; }
+                        let text = wc_norm(&cell_value_to_string(v), match_case);
+                        if text.is_empty() { continue; }
+                        let whole = wc_m(&toks, &text, 0, 0, true).is_some();
+                        let ok = if whole_cell { whole } else { whole || wc_find(&toks, &text, 0).is_some() };
+                        if ok { hits.push((r, *c)); }
+                    }
+                }
+            }
+            hits.sort();
+            hits.dedup();
+            let total = hits.len();
+            let truncated = total > 10000;
+            hits.truncate(10000);
+            let cells: Vec<[u32; 2]> = hits.into_iter().map(|(r, c)| [r, c]).collect();
+            serde_json::json!({"ok": true, "count": total, "truncated": truncated, "cells": cells}).to_string()
+        }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
+    }, true;
+
+    // replace_cells(sheet, r1, c1, r2, c2, pattern, replacement, match_case, whole_cell):
+    // 只改 CellValue::Text 格(数值/公式/富文本/布尔只查找不替换)。
+    // 返回 "ok:替换格数";0 个不标脏。有改动时记录紧致包围盒(依赖图通知复用 CLEARED_RANGES)并标脏两角。
+    fn "replace_cells" => |sheet: i64, r1: i64, c1: i64, r2: i64, c2: i64, pattern: String, replacement: String, match_case: bool, whole_cell: bool| -> String {
+        if pattern.is_empty() { return "err:查找内容为空".to_string(); }
+        if r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 { return "err:区域非法".to_string(); }
+        if !calc_row_ok(r2) || !calc_col_ok(c2) { return "err:区域越界".to_string(); }
+        let toks = wc_compile(&pattern, match_case);
+        with_wb(|wb| {
+            let Some(s) = wb.sheets.get_mut(sheet as usize) else { return "err:sheet 越界".to_string(); };
+            let (r1u, r2u, c1u, c2u) = (r1 as u32, r2 as u32, c1 as u32, c2 as u32);
+            let mut count: u32 = 0;
+            let mut bbox: Option<(u32, u32, u32, u32)> = None;
+            let mut rows_changed: Vec<u32> = Vec::new();
+            for (c, col_data) in s.cells.cols.iter_mut() {
+                if *c < c1u || *c > c2u { continue; }
+                for block in col_data.blocks.iter_mut() {
+                    let start = block.start_row;
+                    for (i, v) in block.values.iter_mut().enumerate() {
+                        let r = start + i as u32;
+                        if r < r1u || r > r2u { continue; }
+                        let CellValue::Text(old) = v else { continue; };
+                        if old.is_empty() { continue; }
+                        let orig: Vec<char> = old.chars().collect();
+                        let norm = wc_norm(old.as_str(), match_case);
+                        let new_text: Option<String> = if whole_cell {
+                            if wc_m(&toks, &norm, 0, 0, true).is_some() { Some(replacement.clone()) } else { None }
+                        } else {
+                            let mut out = String::new();
+                            let mut pos = 0usize;
+                            let mut changed = false;
+                            while let Some((st, e)) = wc_find(&toks, &norm, pos) {
+                                out.extend(orig[pos..st].iter());
+                                out.push_str(&replacement);
+                                pos = e;
+                                changed = true;
+                            }
+                            out.extend(orig[pos..].iter());
+                            if changed { Some(out) } else { None }
+                        };
+                        if let Some(nt) = new_text {
+                            if nt != *old {
+                                *old = nt;
+                                count += 1;
+                                rows_changed.push(r);
+                                bbox = Some(match bbox {
+                                    None => (r, *c, r, *c),
+                                    Some((a, b, d, e)) => (a.min(r), b.min(*c), d.max(r), e.max(*c)),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for r in rows_changed { s.invalidate_row_height(r); }
+            if let Some((a, b, d, e)) = bbox {
+                CLEARED_RANGES.with(|x| x.borrow_mut().push((sheet as usize, a, b, d, e)));
+                mark_dirty(sheet as usize, a, b);
+                mark_dirty(sheet as usize, d, e);
+            }
+            format!("ok:{}", count)
+        }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
+    }, false;
+
     fn "set_cell" => |sheet: i64, row: i64, col: i64, value: String| -> Result<(), Box<rhai::EvalAltResult>> {
         let ok = with_wb(|wb| {
             let sheet_ref = wb.sheets.get_mut(sheet as usize)?;
@@ -1101,6 +1460,24 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
         }).flatten().is_some();
         if !ok {
             return Err(format!("set_cell: sheet {} 不存在(或没有打开的文档),未写入", sheet).into());
+        }
+        mark_dirty(sheet as usize, row as u32, col as u32);
+        Ok(())
+    }, false;
+
+    // set_cell_text(sheet, row, col, value):强制按文本写入,不做任何数字/布尔猜测。
+    // 订单号、身份证号、邮编、电话等"标识符"必须用它(或确保 set_cell 的规则不会把它当数字)。
+    // 空串写入空单元格。
+    fn "set_cell_text" => |sheet: i64, row: i64, col: i64, value: String| -> Result<(), Box<rhai::EvalAltResult>> {
+        let ok = with_wb(|wb| {
+            let sheet_ref = wb.sheets.get_mut(sheet as usize)?;
+            let parsed = if value.is_empty() { CellValue::Empty } else { CellValue::Text(value) };
+            set_cell_in_sheet(sheet_ref, row as u32, col as u32, parsed);
+            sheet_ref.invalidate_row_height(row as u32);
+            Some(())
+        }).flatten().is_some();
+        if !ok {
+            return Err(format!("set_cell_text: sheet {} 不存在(或没有打开的文档),未写入", sheet).into());
         }
         mark_dirty(sheet as usize, row as u32, col as u32);
         Ok(())
@@ -3262,6 +3639,7 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
                 range,
                 kind: roe_model::calc::ConditionalFormatKind::CellFormat { condition, format },
                 stop_if_true: false,
+                priority: u32::MAX,
             });
             Some(())
         }).flatten().is_some();
@@ -4110,8 +4488,21 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
             _ => roe_model::impress::ChartGrouping::Standard,
         };
         let hole_size_pct = val["hole_size_pct"].as_f64().map(|v| v as f32);
+        // 数据源绑定(可选):缺省或格式不对都按 None 处理
+        let source: Option<roe_model::impress::ChartSource> = match val.get("source") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone()).ok(),
+            _ => None,
+        };
         let mut data_labels = roe_model::impress::DataLabels::default();
         if val["show_val"].as_bool().unwrap_or(false) { data_labels.show_val = true; }
+        // 透视图:source.pivot 必须指向存在且带透视表的 sheet,否则会创建永不更新的悬空图表
+        if let Some(pname) = source.as_ref().and_then(|s| s.pivot.as_ref()) {
+            let ok = with_wb(|wb| wb.sheets.iter().any(|s| &s.name == pname && s.pivot.is_some())).unwrap_or(false);
+            if !ok {
+                return Err(format!(
+                    "insert_chart: source.pivot=\"{}\" 不是透视结果表(sheet 不存在或其上没有透视表)", pname).into());
+            }
+        }
 
         let result = with_wb(|wb| {
             let sheet = wb.sheets.get_mut(sheet_idx as usize)?;
@@ -4150,7 +4541,7 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
                 grouping,
                 hole_size_pct,
                 data_labels,
-                slice_border_color: None, legend_pos: None, source: None,
+                slice_border_color: None, legend_pos: None, source: source.clone(),
             });
             Some(new_id)
         });
@@ -4316,6 +4707,8 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
                 "gap_width_pct": c.gap_width_pct.map(|v| r2(v)),
                 "overlap_pct": c.overlap_pct.map(|v| r2(v)),
                 "hole_size_pct": c.hole_size_pct.map(|v| r2(v)),
+                "legend_pos": c.legend_pos.map(|p| format!("{:?}", p)),
+                "source": c.source,
                 "x_pt": r2(c.x_pt), "y_pt": r2(c.y_pt),
                 "width_pt": r2(c.width_pt), "height_pt": r2(c.height_pt),
             }).to_string())
@@ -4782,22 +5175,37 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
             let Some(s) = wb.sheets.get_mut(sheet as usize) else { return "err:sheet 越界".to_string(); };
             mark_struct_edit();
             let col = col as u32;
-            if (col as usize) < s.col_widths.len() {
-                s.col_widths.remove(col as usize);
-            }
-            s.cells.cols.remove(&col);
-            let old: Vec<_> = s.cells.cols.drain().collect();
-            for (c, data) in old {
-                s.cells.cols.insert(if c > col { c - 1 } else { c }, data);
-            }
-            s.merged_cells.retain(|m| !(m.c1 == col && m.c2 == col));
-            for m in s.merged_cells.iter_mut() {
-                if m.c1 > col { m.c1 -= 1; }
-                if m.c2 > col { m.c2 -= 1; }
-            }
-            // cell_formats / col_style / col_hidden / col_outline_level 左移
-            s.shift_cols_for_delete(col);
+            delete_column_impl(s, col);
             rewrite_formulas_for_edit(wb, sheet as usize, roe_calc::ref_shift::Axis::Col, col, -1);
+        "ok".to_string()
+        }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
+    }, false;
+
+    // delete_rows(sheet, row, count):一次删除连续 count 行(0 基起点 row),
+    // 公式与图表数据源只改写一次;整个脚本调用对应一步撤销。
+    fn "delete_rows" => |sheet: i64, row: i64, count: i64| -> String {
+        if count < 1 || count > CALC_MAX_ROW { return "err:count 越界".to_string(); }
+        if !calc_row_ok(row) || !calc_row_ok(row + count - 1) { return "err:行号越界(0..1048575)".to_string(); }
+        with_wb(|wb| {
+            let Some(s) = wb.sheets.get_mut(sheet as usize) else { return "err:sheet 越界".to_string(); };
+            let rows: Vec<u32> = (row as u32..(row + count) as u32).collect();
+            delete_rows_batch(s, &rows);
+            rewrite_formulas_for_edit(wb, sheet as usize, roe_calc::ref_shift::Axis::Row, row as u32, -count);
+        "ok".to_string()
+        }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
+    }, false;
+
+    // delete_columns(sheet, col, count):一次删除连续 count 列(0 基起点 col)。
+    fn "delete_columns" => |sheet: i64, col: i64, count: i64| -> String {
+        if count < 1 || count > CALC_MAX_COL { return "err:count 越界".to_string(); }
+        if !calc_col_ok(col) || !calc_col_ok(col + count - 1) { return "err:列号越界(0..16383)".to_string(); }
+        with_wb(|wb| {
+            let Some(s) = wb.sheets.get_mut(sheet as usize) else { return "err:sheet 越界".to_string(); };
+            let col = col as u32;
+            for _ in 0..count {
+                delete_column_impl(s, col);
+            }
+            rewrite_formulas_for_edit(wb, sheet as usize, roe_calc::ref_shift::Axis::Col, col, -count);
         "ok".to_string()
         }).unwrap_or_else(|| "err:无打开的工作簿".to_string())
     }, false;
@@ -5090,6 +5498,81 @@ fn define_and_register_apis(engine: &mut Engine, is_readonly_env: bool) {
         }
     }, false;
 
+    // slicer_insert(sheet, field, x, y, w, h) -> "ok:<id>" | "err:...":在透视表 sheet 上插入切片器,坐标单位 pt
+    fn "slicer_insert" => |sheet_idx: i64, field: String, x: f64, y: f64, w: f64, h: f64| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_insert_impl(wb, sheet_idx, &field, x, y, w, h)) {
+            None => "err:slicer_insert: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(id)) => format!("ok:{id}"),
+        }
+    }, false;
+
+    // slicer_list(sheet) -> JSON | "err:...":该透视表 sheet 上的切片器清单
+    fn "slicer_list" => |sheet_idx: i64| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_list_impl(wb, sheet_idx)) {
+            None => "err:slicer_list: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(j)) => j,
+        }
+    }, true;
+
+    // slicer_items(sheet, id) -> JSON | "err:...":候选项及选中状态
+    fn "slicer_items" => |sheet_idx: i64, id: i64| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_items_impl(wb, sheet_idx, id)) {
+            None => "err:slicer_items: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(j)) => j,
+        }
+    }, true;
+
+    // slicer_set_selection(sheet, id, values_json) -> "ok" | "err:...":设置选中集,"[]" = 全选
+    fn "slicer_set_selection" => |sheet_idx: i64, id: i64, values_json: String| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_set_selection_impl(wb, sheet_idx, id, &values_json)) {
+            None => "err:slicer_set_selection: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(pts)) => {
+                for (r, c) in pts { mark_dirty(sheet_idx as usize, r, c); }
+                "ok".to_string()
+            }
+        }
+    }, false;
+
+    fn "slicer_set_rect" => |sheet_idx: i64, id: i64, x: f64, y: f64, w: f64, h: f64| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_set_rect_impl(wb, sheet_idx, id, x, y, w, h)) {
+            None => "err:slicer_set_rect: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(_)) => "ok".to_string(),
+        }
+    }, false;
+
+    fn "slicer_set_caption" => |sheet_idx: i64, id: i64, caption: String| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_set_caption_impl(wb, sheet_idx, id, &caption)) {
+            None => "err:slicer_set_caption: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(_)) => "ok".to_string(),
+        }
+    }, false;
+
+    fn "slicer_delete" => |sheet_idx: i64, id: i64| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::slicer_delete_impl(wb, sheet_idx, id)) {
+            None => "err:slicer_delete: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(_)) => "ok".to_string(),
+        }
+    }, false;
+
+    // pivot_set_option(sheet, key, value_json) -> "ok" | "err:...":设置透视表单个开关,目前 key 只有 repeat_labels,value 为 true/false
+    fn "pivot_set_option" => |sheet_idx: i64, key: String, value_json: String| -> String {
+        match with_wb(|wb| crate::calc_api_pivot::set_option_impl(wb, sheet_idx, &key, &value_json)) {
+            None => "err:pivot_set_option: 无打开的工作簿".to_string(),
+            Some(Err(m)) => format!("err:{m}"),
+            Some(Ok(pts)) => {
+                for (r, c) in pts { mark_dirty(sheet_idx as usize, r, c); }
+                "ok".to_string()
+            }
+        }
+    }, false;
+
     // pivot_create(source_sheet, config_json, name) -> "ok:<新sheet索引>" | "err:...":新建透视表 sheet
     // config_json: {"rows":[],"cols":[],"values":[],"agg":"sum","filters":{"字段":["允许值"]}}
     // agg 只允许 sum/mean/count/min/max;filters 是对象,值为空数组=仅作页字段不限制行
@@ -5265,7 +5748,7 @@ fn af_column_texts(sheet: &roe_model::calc::Sheet, col: u32, r1: u32, r2: u32) -
 }
 
 fn parse_string_to_cellvalue(value: &str) -> CellValue {
-    if let Ok(n) = value.parse::<f64>() {
+    if let Some(n) = parse_plain_number(value) {
         CellValue::Number(n)
     } else if value.eq_ignore_ascii_case("true") {
         CellValue::Bool(true)
@@ -5274,6 +5757,38 @@ fn parse_string_to_cellvalue(value: &str) -> CellValue {
     } else {
         CellValue::Text(value.to_string())
     }
+}
+
+/// 字符串能否当"数字"写入单元格。比 `f64::parse` 严格,专门防止静默改数据。
+///
+/// 历史问题(v355 排查):set_cell("00123") 用 f64::parse 解析成功,写成数字 123,
+/// 前导零丢失;"inf"/"NaN"/"infinity" 也会被 f64::parse 接受,写成非有限数字;
+/// 18 位订单号/身份证号转 f64 会静默丢精度。三者都是"标识符被当成数字"。
+/// 以后再发现"为什么前导零没了/数字变了",先看这里。
+///
+/// 规则(任一命中则返回 None,调用方会把它当文本):
+///   1. 解析结果不是有限数(inf、nan、infinity,不区分大小写)
+///   2. 去掉正负号后,以 0 开头且紧跟数字(00123、007、0123.5);单独的 0、0.5、-0.5 仍是数字
+///   3. 去掉正负号后全是数字且去掉前导 0 后超过 15 位(f64 只有约 15 位有效数字)
+/// 仍按数字处理:1.5、-3、1e5、+5、.5(与 Excel 一致)。
+/// 需要强制写文本时用 set_cell_text,不要靠这里猜。
+fn parse_plain_number(value: &str) -> Option<f64> {
+    let n = value.parse::<f64>().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let body = value.strip_prefix(|c| c == '+' || c == '-').unwrap_or(value);
+    let b = body.as_bytes();
+    if b.len() >= 2 && b[0] == b'0' && b[1].is_ascii_digit() {
+        return None;
+    }
+    if !body.is_empty()
+        && body.bytes().all(|c| c.is_ascii_digit())
+        && body.trim_start_matches('0').len() > 15
+    {
+        return None;
+    }
+    Some(n)
 }
 
 /// 单元格展示值文本。实现已下沉到 roe-model（CellValue::to_display_string），
@@ -5574,6 +6089,26 @@ fn set_cell_in_sheet(sheet: &mut roe_model::calc::Sheet, row: u32, col: u32, val
 /// delete_row 曾经不调整"这种新的不一致；影响：删除行落在条件格式/
 /// 数据验证区域内时，规则的 range 不会跟随收缩，需要后续单独排期
 /// 统一处理所有行列结构变更操作的 range 跟随问题）。
+/// 删除单列的数据平移部分(不含公式改写)。delete_column / delete_columns 共用。
+fn delete_column_impl(s: &mut roe_model::calc::Sheet, col: u32) {
+    mark_struct_edit();
+    if (col as usize) < s.col_widths.len() {
+        s.col_widths.remove(col as usize);
+    }
+    s.cells.cols.remove(&col);
+    let old: Vec<_> = s.cells.cols.drain().collect();
+    for (c, data) in old {
+        s.cells.cols.insert(if c > col { c - 1 } else { c }, data);
+    }
+    s.merged_cells.retain(|m| !(m.c1 == col && m.c2 == col));
+    for m in s.merged_cells.iter_mut() {
+        if m.c1 > col { m.c1 -= 1; }
+        if m.c2 > col { m.c2 -= 1; }
+    }
+    // cell_formats / col_style / col_hidden / col_outline_level 左移
+    s.shift_cols_for_delete(col);
+}
+
 fn delete_rows_batch(sheet: &mut roe_model::calc::Sheet, to_delete: &[u32]) {
     if to_delete.is_empty() { return; }
     mark_struct_edit();
@@ -6474,6 +7009,57 @@ mod tests {
         });
         let col = wb.sheets[0].cells.cols.get(&0).unwrap();
         assert!(matches!(col.blocks[0].values[0], CellValue::Number(n) if (n - 42.5).abs() < 1e-9));
+    }
+
+    // 回归(v355):标识符形态的字符串不能被写成数字(丢前导零/写入 NaN/丢精度)。
+    #[test]
+    fn test_set_cell_keeps_identifier_like_strings_as_text() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let cases = ["00123", "007", "inf", "NaN", "infinity", "1234567890123456789"];
+        with_workbook(&mut wb, || {
+            for (i, s) in cases.iter().enumerate() {
+                e.run(format!("set_cell(0, 0, {}, \"{}\")", i, s).as_str()).unwrap();
+            }
+        });
+        for (i, s) in cases.iter().enumerate() {
+            let v = wb.sheets[0].cells.get(0, i as u32);
+            assert!(matches!(&v, CellValue::Text(t) if t.as_str() == *s), "{} 应保持文本", s);
+        }
+    }
+
+    // 回归(v355):正常数字写法仍然是数字,与 Excel 一致。
+    #[test]
+    fn test_set_cell_plain_numbers_still_numbers() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let cases = ["1.5", "0.5", "0", "-0.5", "1e5", "+5", "123"];
+        with_workbook(&mut wb, || {
+            for (i, s) in cases.iter().enumerate() {
+                e.run(format!("set_cell(0, 0, {}, \"{}\")", i, s).as_str()).unwrap();
+            }
+        });
+        for (i, s) in cases.iter().enumerate() {
+            let v = wb.sheets[0].cells.get(0, i as u32);
+            assert!(matches!(&v, CellValue::Number(_)), "{} 应是数字", s);
+        }
+    }
+
+    #[test]
+    fn test_set_cell_text_forces_text() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            e.run(r#"set_cell_text(0, 0, 0, "123")"#).unwrap();
+            e.run(r#"set_cell_text(0, 0, 1, "00123")"#).unwrap();
+        });
+        let a = wb.sheets[0].cells.get(0, 0);
+        let b = wb.sheets[0].cells.get(0, 1);
+        assert!(matches!(&a, CellValue::Text(t) if t.as_str() == "123"));
+        assert!(matches!(&b, CellValue::Text(t) if t.as_str() == "00123"));
     }
 
     #[test]
@@ -8978,6 +9564,25 @@ mod tests {
     }
 
     #[test]
+    fn test_get_chart_config_source_set_and_clear() {
+        let mut wb = empty_wb();
+        let cj = lc_chart(100, 60);
+        let v = lc_list(&mut wb, &format!(
+            "let id = insert_chart(0, 0, 0, `{cj}`); get_chart_config(0, id)"));
+        assert!(v["source"].is_null(), "新图默认无绑定: {v}");
+        let id = v["id"].as_i64().unwrap();
+        let src = r#"{"source":{"sheet":0,"r1":0,"c1":0,"r2":3,"c2":2,"header_row":true,"cat_col":true}}"#;
+        let v2 = lc_list(&mut wb, &format!(
+            "set_chart_style(0, {id}, `{src}`); get_chart_config(0, {id})"));
+        assert_eq!(v2["source"]["r2"], 3, "{v2}");
+        assert_eq!(v2["source"]["c2"], 2, "{v2}");
+        assert_eq!(v2["source"]["header_row"], true, "{v2}");
+        let v3 = lc_list(&mut wb, &format!(
+            "set_chart_style(0, {id}, `{{\"source\":null}}`); get_chart_config(0, {id})"));
+        assert!(v3["source"].is_null(), "{v3}");
+    }
+
+    #[test]
     fn test_get_chart_config_available_in_readonly_engine() {
         let mut wb = empty_wb();
         let cj = lc_chart(100, 60);
@@ -9286,6 +9891,67 @@ mod tests {
         );
         assert_eq!(chart.border_width, 2.5, "border_width should be passed through");
         assert_eq!(chart.gap_width_pct, Some(150.0), "gap_width_pct should be passed through");
+    }
+
+
+    #[test]
+    fn test_insert_chart_bubble_keeps_x_values_and_sizes() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let chart_json = r##"{"kind":"Scatter","title":"b","x_labels":["1","2","3"],"series":[{"name":"s","data":[2.0,4.0,6.0],"x_values":[1.0,3.0,5.0],"sizes":[10.0,20.0,30.0]}]}"##;
+        with_workbook(&mut wb, || {
+            let result: i64 = e.eval(&format!(r#"insert_chart(0, 0, 0, `{chart_json}`)"#)).unwrap();
+            assert!(result > 0);
+        });
+        let s0 = &wb.sheets[0].floating_charts[0].series[0];
+        assert_eq!(s0.x_values, Some(vec![1.0, 3.0, 5.0]));
+        assert_eq!(s0.sizes, Some(vec![10.0, 20.0, 30.0]));
+    }
+
+    #[test]
+    fn test_insert_chart_without_bubble_fields_stays_none() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let chart_json = r##"{"kind":"Scatter","x_labels":["1","2"],"series":[{"name":"s","data":[1.0,2.0]}]}"##;
+        with_workbook(&mut wb, || {
+            let _: i64 = e.eval(&format!(r#"insert_chart(0, 0, 0, `{chart_json}`)"#)).unwrap();
+        });
+        let s0 = &wb.sheets[0].floating_charts[0].series[0];
+        assert!(s0.x_values.is_none() && s0.sizes.is_none());
+    }
+
+    #[test]
+    fn test_insert_chart_sizes_must_be_numbers() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let chart_json = r##"{"kind":"Scatter","x_labels":["1"],"series":[{"name":"s","data":[1.0],"sizes":["big"]}]}"##;
+        let mut msg = String::new();
+        with_workbook(&mut wb, || {
+            match e.eval::<i64>(&format!(r#"insert_chart(0, 0, 0, `{chart_json}`)"#)) {
+                Ok(_) => panic!("sizes 含字符串应报错"),
+                Err(err) => msg = err.to_string(),
+            }
+        });
+        assert!(msg.contains("sizes"), "错误信息应提到 sizes: {msg}");
+        assert_eq!(wb.sheets[0].floating_charts.len(), 0);
+    }
+
+    #[test]
+    fn test_insert_chart_stock_four_series() {
+        let mut wb = empty_wb();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        let chart_json = r##"{"kind":"Stock","x_labels":["d1","d2"],"series":[{"name":"o","data":[1.0,2.0]},{"name":"h","data":[3.0,4.0]},{"name":"l","data":[0.5,1.0]},{"name":"c","data":[2.0,3.0]}]}"##;
+        with_workbook(&mut wb, || {
+            let result: i64 = e.eval(&format!(r#"insert_chart(0, 0, 0, `{chart_json}`)"#)).unwrap();
+            assert!(result > 0);
+        });
+        let ch = &wb.sheets[0].floating_charts[0];
+        assert!(matches!(ch.kind, roe_model::impress::ChartKind::Stock));
+        assert_eq!(ch.series.len(), 4);
     }
 
     #[test]
@@ -10591,7 +11257,7 @@ fn cf_add_rule(sheet: &mut roe_model::calc::Sheet, range_json: &str, kind_json: 
         Ok(k) => k,
         Err(_) => return false,
     };
-    sheet.cond_formats.push(roe_model::calc::ConditionalFormatRule { range, kind, stop_if_true });
+    sheet.cond_formats.push(roe_model::calc::ConditionalFormatRule { range, kind, stop_if_true, priority: u32::MAX });
     true
 }
 
@@ -11261,6 +11927,47 @@ mod sheet_ops_tests {
         }
     }
 
+    fn pivot_chart_json(pivot: &str) -> String {
+        format!(
+            r#"{{"kind":"Bar","title":"t","x_labels":["A"],"series":[{{"name":"s","data":[1]}}],"source":{{"sheet":0,"r1":0,"c1":0,"r2":0,"c2":0,"pivot":"{pivot}"}}}}"#
+        )
+    }
+
+    #[test]
+    fn insert_chart_pivot_source_requires_pivot_sheet() {
+        let mut wb = wb1();
+        let mut p = wb.sheets[0].clone();
+        p.name = "PT".into();
+        p.pivot = Some(roe_model::calc::PivotMeta::default());
+        wb.sheets.push(p);
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            let ok: Result<i64, _> = e.eval(&format!("insert_chart(0, 0, 0, `{}`)", pivot_chart_json("PT")));
+            assert!(ok.is_ok(), "指向透视结果表应成功: {:?}", ok.err());
+            let bad: Result<i64, _> = e.eval(&format!("insert_chart(0, 0, 0, `{}`)", pivot_chart_json("Sheet1")));
+            assert!(bad.is_err(), "指向普通表应被拒绝");
+            let missing: Result<i64, _> = e.eval(&format!("insert_chart(0, 0, 0, `{}`)", pivot_chart_json("不存在")));
+            assert!(missing.is_err(), "指向不存在的表应被拒绝");
+        });
+    }
+
+    #[test]
+    fn rename_sheet_rejected_when_pivot_chart_references_it() {
+        let mut wb = wb1();
+        let mut p = wb.sheets[0].clone();
+        p.name = "数据透视表1".into();
+        p.pivot = Some(roe_model::calc::PivotMeta::default());
+        wb.sheets.push(p);
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            let _: i64 = e.eval(&format!("insert_chart(0, 0, 0, `{}`)", pivot_chart_json("数据透视表1"))).unwrap();
+            let r: String = e.eval("rename_sheet(1, `新名`)").unwrap();
+            assert!(r.starts_with("err:"), "有透视图引用时应拒绝改名: {r}");
+        });
+    }
+
     #[test]
     fn sheet_ops_rename_and_remove() {
         let mut wb = wb1();
@@ -11298,6 +12005,58 @@ mod sheet_ops_tests {
             assert!(r.starts_with("err:"), "被引用应拒绝改名: {r}");
             let r: String = e.eval("remove_sheet(1)").unwrap();
             assert!(r.starts_with("err:"), "被引用应拒绝删除: {r}");
+        });
+    }
+
+    #[test]
+    fn sheet_remove_rejects_chart_source_then_allows_after_clear() {
+        let mut wb = wb1();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            e.run("add_sheet(`数据1`)").unwrap();
+            let id: i64 = e.eval(r#"insert_chart(0, 0, 0, `{"kind":"Bar","x_labels":["x"],"series":[{"name":"s","data":[1]}],"width_pt":100,"height_pt":60}`)"#).unwrap();
+            let set = format!(r#"set_chart_style(0, {id}, `{{"source":{{"sheet":1,"r1":0,"c1":0,"r2":3,"c2":2}}}}`)"#);
+            e.run(set.as_str()).unwrap();
+            let r: String = e.eval("remove_sheet(1)").unwrap();
+            assert!(r.starts_with("err:"), "被图表数据源引用应拒绝: {r}");
+            e.run(format!(r#"set_chart_style(0, {id}, `{{"source":null}}`)"#).as_str()).unwrap();
+            let r: String = e.eval("remove_sheet(1)").unwrap();
+            assert_eq!(r, "ok", "解除绑定后可删");
+        });
+    }
+
+    #[test]
+    fn sheet_remove_shifts_chart_source_indices() {
+        let mut wb = wb1();
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            e.run("add_sheet(`数据1`)").unwrap();
+            e.run("add_sheet(`数据2`)").unwrap();
+            let id: i64 = e.eval(r#"insert_chart(0, 0, 0, `{"kind":"Bar","x_labels":["x"],"series":[{"name":"s","data":[1]}],"width_pt":100,"height_pt":60}`)"#).unwrap();
+            let set = format!(r#"set_chart_style(0, {id}, `{{"source":{{"sheet":2,"r1":0,"c1":0,"r2":3,"c2":2}}}}`)"#);
+            e.run(set.as_str()).unwrap();
+            let r: String = e.eval("remove_sheet(1)").unwrap();
+            assert_eq!(r, "ok", "{r}");
+            let cfg: String = e.eval(format!("get_chart_config(0, {id})").as_str()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+            assert_eq!(v["source"]["sheet"], 1, "删除下标1后,原下标2应变为1: {cfg}");
+        });
+    }
+
+    #[test]
+    fn sheet_ops_reject_when_pivot_source() {
+        let mut wb = wb1();
+        wb.sheets.push(roe_model::calc::Sheet { name: "数据1".into(), ..Default::default() });
+        wb.sheets[0].pivot = Some(roe_model::calc::PivotMeta { source_sheet: "数据1".into(), ..Default::default() });
+        let mut e = rhai::Engine::new();
+        register(&mut e);
+        with_workbook(&mut wb, || {
+            let r: String = e.eval("rename_sheet(1, `别名`)").unwrap();
+            assert!(r.starts_with("err:"), "透视表源应拒绝改名: {r}");
+            let r: String = e.eval("remove_sheet(1)").unwrap();
+            assert!(r.starts_with("err:"), "透视表源应拒绝删除: {r}");
         });
     }
 

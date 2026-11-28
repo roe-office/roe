@@ -621,13 +621,23 @@ pub extern "C" fn roe_rename_sheet(handle: u64, sheet_idx: u32, name: *const std
             set_last_error("roe_rename_sheet: 非 Calc 文档");
             return 1;
         };
-        match wb.sheets.get_mut(sheet_idx as usize) {
-            Some(sheet) => { sheet.name = name_str.clone(); 0 }
-            None => {
-                set_last_error("roe_rename_sheet: sheet_idx 越界");
-                1
+        let idx = sheet_idx as usize;
+        let Some(old) = wb.sheets.get(idx).map(|s| s.name.clone()) else {
+            set_last_error("roe_rename_sheet: sheet_idx 越界");
+            return 1;
+        };
+        wb.sheets[idx].name = name_str.clone();
+        // 透视图按结果表名链接,同步(脚本路径 rename_sheet 是拒绝策略,此处无检查故同步)
+        for sh in wb.sheets.iter_mut() {
+            for c in sh.floating_charts.iter_mut() {
+                if let Some(src) = c.source.as_mut() {
+                    if src.pivot.as_deref() == Some(old.as_str()) {
+                        src.pivot = Some(name_str.clone());
+                    }
+                }
             }
         }
+        0
     });
     result.unwrap_or_else(|| {
         set_last_error("roe_rename_sheet: 无效句柄");

@@ -12,6 +12,7 @@ pub mod xlsx_styles_writer;
 pub mod pptx;
 pub mod pptx_writer;
 pub mod pivot;
+pub mod pivot_date_group;
 
 /// 从文件头字节嗅探图片 MIME 类型。PNG/JPEG/GIF/BMP 已知格式命中，
 /// 未知格式兜底 "image/png"（DEVROOT-002：从 docx.rs 提升为跨
@@ -31,3 +32,5 @@ pub(crate) fn sniff_image_mime(data: &[u8]) -> String {
     }.to_string()
 }
 pub mod latex_omml;
+mod math_unicode;
+mod pptx_math;

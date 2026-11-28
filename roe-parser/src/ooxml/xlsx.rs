@@ -14,7 +14,7 @@ use zip::ZipArchive;
 
 use crate::ParseError;
 use crate::ooxml::sniff_image_mime;
-use crate::ooxml::chart_common::{parse_ooxml_chart_xml, parse_ooxml_theme_colors};
+use crate::ooxml::chart_common::{parse_ooxml_chart_xml, parse_ooxml_chart_xml_with_refs, parse_ooxml_theme_colors};
 use roe_model::common::Color;
 use roe_model::calc::{CellBlock, CellError, CellValue, FormulaDialectSource, Sheet, SparseColumn, SparseGrid, TextRun, Workbook};
 
@@ -25,13 +25,15 @@ pub struct XlsxParser;
 impl XlsxParser {
     /// 解析 xlsx 字节流 → Workbook 内存模型
     pub fn parse(data: &[u8]) -> Result<Workbook, ParseError> {
+        // v345 P1: 条目名含反斜杠或大小写不规范时,先在内存里规范化重打包
+        let fixed = normalize_zip_entry_names(data);
+        let data: &[u8] = fixed.as_deref().unwrap_or(data);
         let cursor = std::io::Cursor::new(data);
         let mut zip = ZipArchive::new(cursor)
             .map_err(|e| ParseError::Malformed(format!("zip open failed: {e}")))?;
 
         // 1. SharedStrings（可能不存在）
-        let sst = read_shared_strings(&mut zip)?;
-
+        
         // ROOT-022/025修复(v133)：读取xl/theme/theme1.xml主题色，
         // 供dataBar/colorScale条件格式的theme+tint颜色解析使用。
         // ROOT CalcThemeTest修复：提前到read_styles之前读取，因为普通单元格
@@ -39,9 +41,11 @@ impl XlsxParser {
         // 此前只在dataBar/colorScale这一条路径接了theme_colors，read_styles
         // 完全没拿到，导致<color theme="N"/>在普通单元格样式场景下静默丢失。
         let theme_colors = read_xlsx_theme_colors(&mut zip);
+        let sst = read_shared_strings(&mut zip, &theme_colors)?;
 
         // 1b. styles.xml → xf格式 + dxf格式
         let (style_formats, dxf_formats) = read_styles(&mut zip, &theme_colors)?;
+        let pivot_num_fmts = read_num_fmt_map(&mut zip); // v342
 
         // 2. workbook.xml → sheet 列表（name, rId, sheetId）
         let sheet_refs = read_workbook_sheets(&mut zip)?;
@@ -51,15 +55,30 @@ impl XlsxParser {
 
         // 3. workbook.xml.rels → rId → target 路径映射
         let rels = read_workbook_rels(&mut zip)?;
+        // v374: 切片器缓存(workbook 级,按 target 路径识别)
+        let slicer_caches: Vec<SlicerCacheRaw> = {
+            let mut v = Vec::new();
+            for t in rels.values() {
+                if t.contains("slicerCaches/") {
+                    if let Ok(x) = read_zip_entry(&mut zip, &normalize_sheet_path(t)) {
+                        if let Some(c) = parse_slicer_cache_xml(&x) { v.push(c); }
+                    }
+                }
+            }
+            v
+        };
 
         // 3b. workbook.xml → definedNames（命名区域）
         let (named_ranges, named_formulas) = read_defined_names(&mut zip)?;
 
         // 4. 逐张 worksheet 解析
         let mut sheets = Vec::with_capacity(sheet_refs.len());
-        let mut pivot_pending: Vec<(usize, Option<String>, crate::ooxml::pivot::PivotConfigExtract, Option<String>, Option<String>, Option<String>, Option<roe_model::calc::PivotLayoutMode>, bool)> = Vec::new();
+        let mut pivot_pending: Vec<(usize, Option<String>, crate::ooxml::pivot::PivotConfigExtract, Option<String>, Option<String>, Option<String>, Option<roe_model::calc::PivotLayoutMode>, bool, Option<(u32, u32, u32, u32)>, (bool, bool, bool), (bool, bool), bool, u64)> = Vec::new();
         // chartEx 统计图:循环内只收集,全部 sheet 读完后再回填数据(支持跨 sheet 引用)
         let mut stat_pending: Vec<(usize, String, i64, i64, i64, i64)> = Vec::new();
+        // 图表 <c:f> 引用:循环内暂存(sheet 下标, 图表下标, refs),读完所有 sheet 后换算 sheet 名→下标回填 source
+        let mut chart_refs_pending: Vec<(usize, usize, Vec<crate::ooxml::chart_common::SerRefs>)> = Vec::new();
+        let mut slicer_pending: Vec<(usize, Vec<(String, (f32, f32, f32, f32))>, Vec<SlicerPartRaw>)> = Vec::new();
         for sr in &sheet_refs {
             let target = rels.get(&sr.r_id).ok_or_else(|| {
                 ParseError::Malformed(format!("no rel for sheet rId={}", sr.r_id))
@@ -134,10 +153,14 @@ impl XlsxParser {
                         sheet.cond_formats.push(x14_rule);
                     }
                 }
+                // v347: x14 规则并入后按 priority 稳定排序(无 priority 的留在末尾)
+                sheet.cond_formats.sort_by_key(|r| r.priority);
                 // ROOT-005修复(v126)：解析<autoFilter>标签，此前sheet.auto_filter
                 // 恒为None，导致筛选下拉按钮UI完全不渲染。
                 sheet.auto_filter = parse_autofilter_from_xml(&sheet_xml);
             }
+            let mut sl_anchors: Vec<(String, (f32, f32, f32, f32))> = Vec::new();
+            let mut sl_parts: Vec<SlicerPartRaw> = Vec::new();
             // drawing → chart 解析
             let sheet_rels_path = path.replace("worksheets/", "worksheets/_rels/").replace(".xml", ".xml.rels");
             if let Ok(rels_xml) = read_zip_entry(&mut zip, &sheet_rels_path) {
@@ -153,7 +176,8 @@ impl XlsxParser {
                     let drawing_rels_xml = read_zip_entry(&mut zip, &drawing_rels_path).unwrap_or_default();
                     let drawing_rel_map = parse_simple_rels(&drawing_rels_xml);
                     let chart_entries = extract_chart_rids_from_drawing(&drawing_xml);
-                    for (chart_rid, x_emu, y_emu, cx_emu, cy_emu) in chart_entries {
+                    let chart_anchors = extract_chart_anchors_from_drawing(&drawing_xml);
+                    for (chart_idx, (chart_rid, x_emu, y_emu, cx_emu, cy_emu)) in chart_entries.into_iter().enumerate() {
                         let chart_target = match drawing_rel_map.get(&chart_rid) {
                             Some(t) => t.clone(),
                             None => continue,
@@ -167,7 +191,7 @@ impl XlsxParser {
                             stat_pending.push((sheets.len(), chart_xml, x_emu, y_emu, cx_emu, cy_emu));
                             continue;
                         }
-                        if let Some(mut model) = parse_ooxml_chart_xml(&chart_xml, &theme_colors, &HashMap::new()) {
+                        if let Some((mut model, chart_refs)) = parse_ooxml_chart_xml_with_refs(&chart_xml, &theme_colors, &HashMap::new()) {
                             // EMU → pt（1 pt = 12700 EMU），参照图片坐标换算的既有模式
                             model.x_pt = x_emu as f32 / 12700.0;
                             model.y_pt = y_emu as f32 / 12700.0;
@@ -177,16 +201,30 @@ impl XlsxParser {
                             if cy_emu > 0 {
                                 model.height_pt = cy_emu as f32 / 12700.0;
                             }
+                            // v326 ROOT-108:graphicFrame 无 xfrm(cx/cy 均 0)时,
+                            // 位置尺寸取自 twoCellAnchor 的 from/to 单元格锚点。
+                            if cx_emu == 0 && cy_emu == 0 {
+                                if let Some(Some((from, to))) = chart_anchors.get(chart_idx) {
+                                    let (fx, fy) = anchor_to_pt(&sheet, *from);
+                                    let (tx, ty) = anchor_to_pt(&sheet, *to);
+                                    model.x_pt = fx;
+                                    model.y_pt = fy;
+                                    if tx > fx { model.width_pt = tx - fx; }
+                                    if ty > fy { model.height_pt = ty - fy; }
+                                }
+                            }
                             // 导入图表 id 补发:同 sheet 内 max+1,0 为哨兵值(与 insert_chart 一致)
                             model.id = sheet.floating_charts.iter().map(|c| c.id)
                                 .chain(sheet.floating_stat_charts.iter().map(|c| c.id))
                                 .max().unwrap_or(0) + 1;
+                            chart_refs_pending.push((sheets.len(), sheet.floating_charts.len(), chart_refs));
                             sheet.floating_charts.push(model);
                         }
                     }
-                    let drawing_xml_clean = strip_chartex_fallback(&drawing_xml);
+                    sl_anchors.extend(extract_slicer_anchors(&drawing_xml, &sheet));
+                    let drawing_xml_clean = strip_slicer_alternate_content(&strip_chartex_fallback(&drawing_xml));
                     collect_xlsx_images(&mut zip, &drawing_xml_clean, &drawing_rel_map, &mut sheet);
-                    collect_xlsx_shapes(&drawing_xml_clean, &mut sheet);
+                    collect_xlsx_shapes(&drawing_xml_clean, &mut sheet, &theme_colors);
                 }
             }
             // v156：B路径接线 —— 检测 sheet rels 里的 pivotTable 引用，
@@ -214,14 +252,146 @@ impl XlsxParser {
                             read_zip_entry(&mut zip, &p).ok()
                         })
                         .unwrap_or_default();
-                    let (field_names, _cache_fields, data_source_sheet, data_source_ref) = crate::ooxml::pivot::parse_cache_definition_full(&cache_xml);
+                    let (field_names, cache_fields, data_source_sheet, data_source_ref) = crate::ooxml::pivot::parse_cache_definition_full(&cache_xml);
                     let (pt_name, pt_style) = crate::ooxml::pivot::parse_pivot_table_info(&pivot_xml);
-                    if let Some(cfg_extract) = crate::ooxml::pivot::extract_pivot_config(&pivot_xml, &field_names) {
+                    if let Some(mut cfg_extract) = crate::ooxml::pivot::extract_pivot_config(&pivot_xml, &field_names) {
+                        cfg_extract.visible_filters = crate::ooxml::pivot::extract_pivot_visible_filters(&pivot_xml, &field_names, &cache_fields);
+                        // v346: 缓存记录数,重算时用来补回尾部空白记录
+                        cfg_extract.cache_record_count = cache_xml.find("recordCount=\"").and_then(|i| {
+                            let s = &cache_xml[i + 13..];
+                            s.split('"').next().and_then(|v| v.parse::<u32>().ok())
+                        });
+                        // v350: 日期字段名(cache_xml 仅在此作用域可用)
+                        cfg_extract.date_fields = crate::ooxml::pivot::parse_cache_date_fields(&cache_xml);
+                        // v374: 切片器选中状态覆盖 h="1" 隐藏项(以切片器为准);全选则撤销该字段筛选
+                        for sc in &slicer_caches {
+                            if let Some(fi) = field_names.iter().position(|n| n == &sc.source_name) {
+                                if let Some(cf) = cache_fields.get(fi) {
+                                    let sel: Vec<String> = sc.items.iter()
+                                        .filter(|(_, on)| *on)
+                                        .filter_map(|(x, _)| cf.get(*x).cloned())
+                                        .collect();
+                                    if sc.items.iter().all(|(_, on)| *on) {
+                                        cfg_extract.visible_filters.remove(&sc.source_name);
+                                    } else if !sel.is_empty() {
+                                        cfg_extract.visible_filters.insert(sc.source_name.clone(), sel);
+                                    }
+                                }
+                            }
+                        }
+                        // v342: 值字段/行字段的数字格式码
+                        {
+                            let (pf_ids, df_ids) = crate::ooxml::pivot::parse_pivot_num_fmt_ids(&pivot_xml);
+                            let resolve = |id: u32| -> Option<String> {
+                                if let Some(s) = pivot_num_fmts.get(&id) { return Some(s.clone()); }
+                                if id == 0 { return None; }
+                                builtin_num_fmt(id).map(|s| s.to_string())
+                            };
+                            cfg_extract.value_num_fmts = df_ids.iter().map(|id| resolve(*id)).collect();
+                            let (rc, cc) = crate::ooxml::pivot::parse_pivot_header_captions(&pivot_xml);
+                            cfg_extract.row_header_caption = rc;
+                            cfg_extract.col_header_caption = cc;
+                            cfg_extract.first_header_row = pivot_xml.find("<location").and_then(|i| {
+                                let t = &pivot_xml[i..];
+                                let t = &t[..t.find('>')?];
+                                let k = "firstHeaderRow=\"";
+                                let j = t.find(k)? + k.len();
+                                t[j..].split('"').next()?.parse::<u32>().ok()
+                            });
+                            cfg_extract.data_caption = pivot_xml.find("dataCaption=\"").and_then(|i| {
+                                let s = &pivot_xml[i + 13..];
+                                s.split('"').next().map(|v| v.to_string())
+                            });
+                            cfg_extract.grand_total_caption = pivot_xml.find("grandTotalCaption=\"").and_then(|i| {
+                                let s = &pivot_xml[i + 19..];
+                                s.split('"').next().filter(|v| !v.is_empty()).map(|v| v.to_string())
+                            });
+                            let mut rf: Vec<(String, String)> = Vec::new();
+                            for r in &cfg_extract.row_fields {
+                                if let Some(i) = field_names.iter().position(|n| n == r) {
+                                    if let Some(Some(id)) = pf_ids.get(i) {
+                                        if let Some(code) = resolve(*id) { rf.push((r.clone(), code)); }
+                                    }
+                                }
+                            }
+                            for (k, v) in rf { cfg_extract.row_field_num_fmts.insert(k, v); }
+                        }
+                        // v339 C1: 分组字段的 item x 指向 groupItems,C2 之前不套用其隐藏项筛选
+                        for g in crate::ooxml::pivot::parse_cache_grouped_field_names(&cache_xml) {
+                            cfg_extract.visible_filters.remove(&g);
+                        }
+                        // v354: 分组页字段筛选。items 的 x 指向 groupItems,记下允许的下标,重算前再对着源表日期列换成原值白名单
+                        {
+                            let vis = crate::ooxml::pivot_date_group::parse_pivot_visible_item_indices(&pivot_xml);
+                            for g in crate::ooxml::pivot_date_group::parse_cache_field_groups(&cache_xml) {
+                                if !matches!(g.group_by.as_str(), "months" | "quarters" | "years") { continue; }
+                                if !cfg_extract.filter_fields.contains(&g.name) { continue; }
+                                let (Some(base), Some(sy)) = (g.base, g.start_year()) else { continue };
+                                if let Some(allowed) = vis.get(&g.index) {
+                                    cfg_extract.grouped_page_filters.push((g.name.clone(), base, g.group_by.clone(), sy, allowed.clone()));
+                                }
+                            }
+                        }
+                        // v340 C2: 日期分组。折叠的分组字段之后的列字段不展开;源表没有的 years 派生字段登记为派生列。
+                        {
+                            use crate::ooxml::pivot_date_group as dg;
+                            let groups = dg::parse_cache_field_groups(&cache_xml);
+                            if !groups.is_empty() {
+                                let gnames: std::collections::HashSet<String> = groups.iter().map(|g| g.name.clone()).collect();
+                                let collapsed: std::collections::HashSet<String> = dg::collapsed_field_names(&pivot_xml, &field_names)
+                                    .into_iter().filter(|n| gnames.contains(n)).collect();
+                                cfg_extract.collapsed_fields = { let mut v: Vec<String> = collapsed.iter().cloned().collect(); v.sort(); v };
+                                if cfg_extract.col_fields.iter().any(|c| collapsed.contains(c)) {
+                                    let before_len = cfg_extract.col_fields.len();
+                                    cfg_extract.col_fields_full = cfg_extract.col_fields.clone();
+                                    cfg_extract.col_fields = dg::truncate_cols_after_collapsed(&cfg_extract.col_fields, &collapsed);
+                                    cfg_extract.header_layers_extra = (before_len - cfg_extract.col_fields.len()) as u32;
+                                    // v358: 截断后仍显示的收起字段(其标签前画 ⊞)
+                                    cfg_extract.collapsed_col_fields = cfg_extract.col_fields.iter().filter(|c| collapsed.contains(*c)).cloned().collect();
+                                }
+                                let ncols = match (data_source_ref.as_deref().and_then(crate::ooxml::pivot::parse_ref_top_left_pub),
+                                                   data_source_ref.as_deref().and_then(crate::ooxml::pivot::parse_ref_bottom_right_pub)) {
+                                    (Some((_, c1)), Some((_, c2))) if c2 >= c1 => (c2 - c1 + 1) as usize,
+                                    _ => usize::MAX,
+                                };
+                                for g in &groups {
+                                    let used = cfg_extract.row_fields.contains(&g.name) || cfg_extract.col_fields.contains(&g.name) || cfg_extract.col_fields_full.contains(&g.name);
+                                    if used && matches!(g.group_by.as_str(), "years" | "quarters" | "months") && (g.index >= ncols || g.base == Some(g.index)) {
+                                        if let Some(b) = g.base {
+                                            cfg_extract.derived_cols.push(dg::DerivedDateCol { name: g.name.clone(), base_index: b, group_by: g.group_by.clone() });
+                                            if g.group_by != "years" {
+                                                cfg_extract.group_item_labels.insert(g.name.clone(), g.items.clone());
+                                                cfg_extract.row_field_num_fmts.remove(&g.name);
+                                                cfg_extract.date_fields.retain(|n| n != &g.name);
+                                            }
+                                            // v343: 行标签已是年份数字,不能再套原日期列的数字格式(否则 1965 被渲染成 1905-05-18)
+                                            cfg_extract.row_field_num_fmts.remove(&g.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let pt_layout = crate::ooxml::pivot::parse_pivot_layout(&pivot_xml);
                         let pt_sub_bottom = crate::ooxml::pivot::parse_pivot_subtotals_bottom(&pivot_xml);
-                        pivot_pending.push((sheets.len(), data_source_sheet, cfg_extract, data_source_ref, pt_name, pt_style, pt_layout, pt_sub_bottom));
+                        let pt_location = crate::ooxml::pivot::parse_pivot_location(&pivot_xml);
+                        let pt_flags = crate::ooxml::pivot::parse_pivot_flags(&pivot_xml);
+                        let pt_sub_flags = crate::ooxml::pivot::parse_pivot_subtotal_flags(&pivot_xml);
+                        let pt_row_sub_mask = crate::ooxml::pivot::parse_pivot_row_subtotal_off_mask(&pivot_xml);
+                        let pt_fill_down = crate::ooxml::pivot::parse_pivot_fill_down_labels(&pivot_xml);
+                        // v339 K: 同 sheet 多张透视表时,rels 是 HashMap,遍历顺序不固定;
+                        // 改为全部解析,只保留 location 左上角最靠前(先行后列)的一张,保证确定性。
+                        let this_key = pt_location.map(|l| (l.0, l.1)).unwrap_or((u32::MAX, u32::MAX));
+                        let cur_sheet = sheets.len();
+                        let existing = pivot_pending.iter().position(|e| e.0 == cur_sheet);
+                        let item = (cur_sheet, data_source_sheet, cfg_extract, data_source_ref, pt_name, pt_style, pt_layout, pt_sub_bottom, pt_location, pt_flags, pt_sub_flags, pt_fill_down, pt_row_sub_mask);
+                        match existing {
+                            None => pivot_pending.push(item),
+                            Some(i) => {
+                                let old_key = pivot_pending[i].8.map(|l| (l.0, l.1)).unwrap_or((u32::MAX, u32::MAX));
+                                if this_key < old_key { pivot_pending[i] = item; }
+                            }
+                        }
                     }
-                    break; // 每个 sheet 只处理第一个 pivotTable
                 }
             }
             // ROOT-011：table1.xml 解析，通过 sheet rels 找到该 sheet 关联的 table 定义
@@ -239,9 +409,36 @@ impl XlsxParser {
                     }
                 }
             }
+            // v374: 本 sheet 的 slicers 部件(列出全部切片器)
+            if !sl_anchors.is_empty() {
+                if let Ok(rx) = read_zip_entry(&mut zip, &sheet_rels_path) {
+                    for t in parse_simple_rels(&rx).values() {
+                        if t.contains("slicers/") && !t.contains("slicerCaches") {
+                            if let Ok(x) = read_zip_entry(&mut zip, &normalize_sheet_path(t)) {
+                                sl_parts.extend(parse_slicers_part_xml(&x));
+                            }
+                        }
+                    }
+                }
+                slicer_pending.push((sheets.len(), std::mem::take(&mut sl_anchors), std::mem::take(&mut sl_parts)));
+            }
             sheets.push(sheet);
         }
 
+
+        // 图表数据源回填:<c:f> 严格匹配整齐矩形才绑定,否则保持字面量快照
+        {
+            let names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+            let idx = |n: &str| names.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| i as u32);
+            for (si, ci, refs) in chart_refs_pending {
+                if let Some(ch) = sheets.get_mut(si).and_then(|sh| sh.floating_charts.get_mut(ci)) {
+                    // 透视图:pivotSource 已回填 source.pivot,不被 <c:f> 区域回填覆盖
+                    if ch.source.as_ref().map_or(false, |s| s.pivot.is_some()) { continue; }
+                    let src = crate::ooxml::chart_common::source_from_refs(&*ch, &refs, &idx);
+                    ch.source = src;
+                }
+            }
+        }
 
         // chartEx 统计图后处理:回填 definedName 数据 → 解析 → 发 id → 入 floating_stat_charts
         for (si, chart_xml, x_emu, y_emu, cx_emu, cy_emu) in stat_pending {
@@ -306,7 +503,8 @@ impl XlsxParser {
         // 索引），避免产生更隐蔽的数据错误。多透视表场景的支持留待
         // 后续升级（需要重新设计索引管理，比如逆序处理或改用稳定
         // 标识而非位置索引）。
-        if let Some((pivot_sheet_idx, data_source_sheet_name, cfg_extract, pv_source_ref, pv_name, pv_style, pv_layout, pv_sub_bottom)) = pivot_pending.into_iter().next() {
+        if let Some((pivot_sheet_idx, data_source_sheet_name, mut cfg_extract, pv_source_ref, pv_name, pv_style, pv_layout, pv_sub_bottom, pv_location, pv_flags, pv_sub_flags, pv_fill_down, pv_row_sub_mask)) = pivot_pending.into_iter().next() {
+            let mut pv_recomputed = false; // v339: 重算成功后才清空静态快照
             if let Some(source_name) = data_source_sheet_name {
                 if let Some(source_idx) = wb.sheets.iter().position(|s| s.name == source_name) {
                     // xlsx dataField subtotal 命名 -> ROE 内部聚合命名映射
@@ -338,9 +536,135 @@ impl XlsxParser {
                         agg,
                         filters: cfg_extract.filter_fields.iter().map(|f| (f.clone(), Vec::new())).collect(),
                     };
-                    if let Ok(new_idx) = roe_polars_bridge::pivot_sheet_into_workbook_v2(
-                        &mut wb, source_idx, &cfg, "__pivot_pathB_tmp__".to_string(),
-                    ) {
+                    // v334 ROOT-142c: cells.set(Empty) 不会收缩已用区域,同 sheet 时快照所在的行列
+                    // 会让 DataFrame 多出空行(列字段多出空值节点)。重算期间把源 sheet 的 cells
+                    // 临时裁成 cacheSource 的 ref 范围,算完换回原样。
+                    let mut saved_cells: Option<roe_model::calc::SparseGrid> = None;
+                    if let Some(rf) = pv_source_ref.as_deref() {
+                        if let (Some((sr1, sc1)), Some((sr2, sc2))) = (
+                            crate::ooxml::pivot::parse_ref_top_left_pub(rf),
+                            crate::ooxml::pivot::parse_ref_bottom_right_pub(rf),
+                        ) {
+                            // v354: 分组页字段筛选:按 groupItems 下标命中的源表日期原值(序列号文本)作白名单
+                            for (gname, base, gby, start_year, allowed) in cfg_extract.grouped_page_filters.iter() {
+                                let by = match gby.as_str() {
+                                    "months" => crate::ooxml::pivot_date_group::DateGroupBy::Months,
+                                    "quarters" => crate::ooxml::pivot_date_group::DateGroupBy::Quarters,
+                                    "years" => crate::ooxml::pivot_date_group::DateGroupBy::Years,
+                                    _ => continue,
+                                };
+                                let bc = sc1 + *base as u32;
+                                let mut wl: Vec<String> = Vec::new();
+                                for r in (sr1 + 1)..=sr2 {
+                                    if let roe_model::calc::CellValue::Number(n) = wb.sheets[source_idx].cells.get(r, bc) {
+                                        if let Some(i) = crate::ooxml::pivot_date_group::group_item_index(by, n, *start_year) {
+                                            if allowed.contains(&i) {
+                                                let t = if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{}", n) };
+                                                if !wl.contains(&t) {
+                                                    if n.fract() == 0.0 { wl.push(format!("{:.1}", n)); }
+                                                    wl.push(t);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !wl.is_empty() {
+                                    cfg_extract.visible_filters.insert(gname.clone(), wl);
+                                }
+                            }
+                            // v345 P8: 裁剪结果平移到 (0,0),桥接按第0行第0列读表头(源区域不从A1开始时此前读不到列名)
+                            let mut trimmed = roe_model::calc::Sheet::default().cells;
+                            for r in sr1..=sr2 {
+                                for c in sc1..=sc2 {
+                                    let v = wb.sheets[source_idx].cells.get(r, c);
+                                    if !matches!(v, roe_model::calc::CellValue::Empty) {
+                                        trimmed.set(r - sr1, c - sc1, v);
+                                    }
+                                }
+                            }
+                            // v340 C2: 补日期派生列(右侧追加;表头=字段名,值=base 日期的年份数字),算完随 saved_cells 一并恢复
+                            let mut extra_k: u32 = 0;
+                            for d in cfg_extract.derived_cols.iter() {
+                                let bc = sc1 + d.base_index as u32;
+                                // v343: 源表该列表头就叫字段名 => 分组字段是原日期列自身,原地把日期换成年份;否则右侧追加派生列
+                                let in_place = matches!(wb.sheets[source_idx].cells.get(sr1, bc), roe_model::calc::CellValue::Text(ref t) if *t == d.name);
+                                let dc = if in_place { bc } else { let x = (sc2 + 1) + extra_k; extra_k += 1; x };
+                                if !in_place {
+                                    trimmed.set(0, dc - sc1, roe_model::calc::CellValue::Text(d.name.clone()));
+                                }
+                                for r in (sr1 + 1)..=sr2 {
+                                    if let roe_model::calc::CellValue::Number(n) = wb.sheets[source_idx].cells.get(r, bc) {
+                                        if let Some((y, mo, _)) = crate::ooxml::pivot_date_group::serial_to_ymd(n) {
+                                            let v = match d.group_by.as_str() { "quarters" => ((mo - 1) / 3 + 1) as f64, "months" => mo as f64, _ => y as f64 };
+                                            trimmed.set(r - sr1, dc - sc1, roe_model::calc::CellValue::Number(v));
+                                        }
+                                    }
+                                }
+                            }
+                            // v346: 缓存声明的记录数多于实际数据行时,在表尾补一个空行(对应缓存里的 <m/> 空白项)
+                            if let Some(rc) = cfg_extract.cache_record_count {
+                                let mut have_rows: u32 = 0;
+                                for (_, col) in trimmed.cols.iter() {
+                                    for b in col.blocks.iter() {
+                                        have_rows = have_rows.max(b.start_row + b.values.len() as u32);
+                                    }
+                                }
+                                if rc + 1 > have_rows {
+                                    trimmed.set(rc, 0, roe_model::calc::CellValue::Empty);
+                                }
+                            }
+                            saved_cells = Some(std::mem::replace(&mut wb.sheets[source_idx].cells, trimmed));
+                        }
+                    }
+                    // v354: 每个值字段各自的聚合方式(dataField@subtotal)
+                    let value_aggs: Vec<String> = cfg_extract.value_fields.iter().map(|(_, a)| map_agg(a)).collect();
+                    let bridge_res = roe_polars_bridge::pivot_sheet_into_workbook_v2_aggs(
+                        &mut wb, source_idx, &cfg, "__pivot_pathB_tmp__".to_string(), &cfg_extract.sort,
+                        roe_polars_bridge::PivotOpts::default(), &value_aggs,
+                    );
+                    if let Err(e) = &bridge_res { eprintln!("pivot recompute failed, keep static snapshot: {:?}", e); }
+                    if bridge_res.is_err() {
+                        if let Some(orig) = saved_cells.take() {
+                            wb.sheets[source_idx].cells = orig;
+                        }
+                    }
+                    if let Ok(new_idx) = bridge_res {
+                        // v352: 排序声明写回 meta.sort,后续 in_place 刷新(布局/小计掩码等)才不会丢排序
+                        if !cfg_extract.sort.is_empty() {
+                            if let Some(m) = wb.sheets[new_idx].pivot.as_mut() { m.sort = cfg_extract.sort.clone(); }
+                        }
+                        // v342: 折叠截断掉的表头层数回灌(先于其它 in_place 刷新,保证 data_row_start 一致)
+                        if cfg_extract.header_layers_extra > 0 {
+                            let _ = roe_polars_bridge::pivot_set_header_layers_extra_in_place(&mut wb, new_idx, cfg_extract.header_layers_extra);
+                        }
+                        // v337 任务A: h="1" 隐藏项 -> 可见值白名单。重算成功后才写,经 in_place 接口同时更新 field_filters。
+                        {
+                            let mut keys: Vec<&String> = cfg_extract.visible_filters.keys().collect();
+                            keys.sort();
+                            for k in keys {
+                                let mut vals: Vec<String> = Vec::new();
+                                for v in &cfg_extract.visible_filters[k] {
+                                    vals.push(v.clone());
+                                    if let Some(nv) = normalize_pivot_number_text(v) {
+                                        if &nv != v { vals.push(nv); }
+                                    }
+                                    // Bool 列在 DataFrame 里显示为 true/false(公式缓存时可能是 TRUE/FALSE)
+                                    if v == "1" { vals.push("true".into()); vals.push("TRUE".into()); }
+                                    else if v == "0" { vals.push("false".into()); vals.push("FALSE".into()); }
+                                }
+                                if vals.is_empty() { continue; }
+                                let _ = roe_polars_bridge::pivot_set_filter_in_place(&mut wb, new_idx, k, vals);
+                                // 兜底(权宜):白名单把数据滤光,多半是值的字符串形式对不上
+                                // (如公式列缓存为空的 bool_field_filter),撤销该字段过滤,回到未筛选状态。
+                                let emptied = wb.sheets[new_idx].pivot.as_ref().map_or(false, |m| {
+                                    !m.row_tree.children.iter().any(|c| !c.is_subtotal)
+                                        && !m.col_tree.children.iter().any(|c| !c.is_subtotal)
+                                });
+                                if emptied {
+                                    let _ = roe_polars_bridge::pivot_set_filter_in_place(&mut wb, new_idx, k, Vec::new());
+                                }
+                            }
+                        }
                         if let Some(mode) = pv_layout.clone() {
                             // 重建后按文件声明的布局就地切换(重算 data_col_start/last_col 并重新物化);失败保持默认
                             let _ = roe_polars_bridge::pivot_set_layout_in_place(&mut wb, new_idx, mode);
@@ -349,18 +673,75 @@ impl XlsxParser {
                             // 小计在组底:只存在于 parser 读取结果里,重建后必须显式回灌;失败保持默认(在上)
                             let _ = roe_polars_bridge::pivot_set_subtotals_position_in_place(&mut wb, new_idx, false);
                         }
+                        // v334 ROOT-142b: 文件声明的总计开关回灌(缺省 true,不改默认行为)
+                        let (pv_data_on_rows, pv_row_gt, pv_col_gt) = pv_flags;
+                        // v339: 单值字段时 dataOnRows="1" 无意义(写出端同样只在多值字段时才写),不回灌
+                        let pv_value_count = wb.sheets[new_idx].pivot.as_ref().map(|m| m.value_fields.len()).unwrap_or(0);
+                        if pv_data_on_rows && pv_value_count > 1 {
+                            let _ = roe_polars_bridge::pivot_set_data_on_rows_in_place(&mut wb, new_idx, true);
+                        }
+                        if !pv_row_gt || !pv_col_gt {
+                            let _ = roe_polars_bridge::pivot_set_grand_totals_in_place(&mut wb, new_idx, pv_row_gt, pv_col_gt);
+                        }
+                        // v336 ROOT-142d: defaultSubtotal="0" 的方向关闭小计(缺省开,不改默认行为)
+                        if pv_row_sub_mask != 0 {
+                            let _ = roe_polars_bridge::pivot_set_row_subtotal_mask_in_place(&mut wb, new_idx, pv_row_sub_mask);
+                        }
+                        let (pv_row_sub, pv_col_sub) = pv_sub_flags;
+                        if !pv_row_sub || !pv_col_sub {
+                            let _ = roe_polars_bridge::pivot_set_subtotals_in_place(&mut wb, new_idx, pv_row_sub, pv_col_sub);
+                        }
+                        // 后续的 *_in_place 刷新也要读裁剪后的源数据,到这里才恢复原 cells
+                        if let Some(orig) = saved_cells.take() {
+                            wb.sheets[source_idx].cells = orig;
+                        }
                         let mut taken_pivot = wb.sheets[new_idx].pivot.take();
                         if let Some(m) = taken_pivot.as_mut() {
                             m.source_ref = pv_source_ref.clone();
                             m.name = pv_name.clone();
                             m.style_name = pv_style.clone();
+                            m.theme_palette = build_theme_palette(&theme_colors);
+                            m.theme_palette = build_theme_palette(&theme_colors);
+                            // v334 ROOT-142: 落点取自文件声明的 location 左上角(0-indexed),
+                            // 不用 bridge 里写死的 A3,否则会盖住同 sheet 源数据。
+                            // v334 ROOT-142: cells_rect 是 bridge 在临时 sheet(A3 起摆)上物化留下的旧矩形,
+                            // 对目标 sheet 无意义;不置空的话 materialize_pivot 会按它清掉同 sheet 源数据。
+                            m.cells_rect = None;
+                            m.repeat_labels = pv_fill_down;
+                            m.value_num_fmts = cfg_extract.value_num_fmts.clone();
+                            m.row_field_num_fmts = cfg_extract.row_field_num_fmts.clone();
+                            m.date_fields = cfg_extract.date_fields.clone();
+                            m.row_header_caption = cfg_extract.row_header_caption.clone();
+                            m.col_header_caption = cfg_extract.col_header_caption.clone();
+                            m.data_caption = cfg_extract.data_caption.clone();
+                            m.grand_total_caption = cfg_extract.grand_total_caption.clone();
+                            m.collapsed_col_fields = cfg_extract.collapsed_col_fields.clone();
+                            m.col_fields_full = cfg_extract.col_fields_full.clone();
+                            m.collapsed_fields = cfg_extract.collapsed_fields.clone();
+                            m.group_item_labels = cfg_extract.group_item_labels.clone();
+                            m.derived_cols = cfg_extract.derived_cols.iter().map(|d| roe_model::calc::PivotDerivedCol { name: d.name.clone(), base_index: d.base_index as usize, group_by: d.group_by.clone() }).collect();
+                            m.cache_record_count = cfg_extract.cache_record_count;
+                            m.first_header_row = cfg_extract.first_header_row;
+                            if let Some((lr1, lc1, _, _)) = pv_location {
+                                // v354: 主体顶部 = base_row + 页字段数 = location 左上角;筛选区在主体上方,中间空一行
+                                let nf = m.filter_fields.len() as u32;
+                                m.base_row = lr1.saturating_sub(nf);
+                                m.filter_row_start = if nf == 0 { 0 } else { lr1.saturating_sub(nf + 1) };
+                                m.base_col = lc1;
+                            }
                             let order = cfg_extract.filter_fields.clone();
                             m.filter_fields.sort_by_key(|f| order.iter().position(|n| n == &f.name).unwrap_or(usize::MAX));
                         }
                         if let Some(target) = wb.sheets.get_mut(pivot_sheet_idx) {
                             target.pivot = taken_pivot;
+                            // v374: 挂载切片器(字段须是该透视表的行/列/页字段)
+                            if let (Some(m), Some((_, an, pa))) = (target.pivot.as_mut(), slicer_pending.iter().find(|e| e.0 == pivot_sheet_idx)) {
+                                let defs = build_slicer_defs(an, pa, &slicer_caches, m);
+                                m.slicers = defs;
+                            }
                         }
                         wb.sheets.remove(new_idx);
+                        pv_recomputed = true;
                     }
                 }
             }
@@ -377,8 +758,16 @@ impl XlsxParser {
             // 内容——不管那份静态快照实际范围多大，用已用区域兜底可以
             // 保证不会有遗漏（已知局限：如果这个sheet除了透视表快照还有
             // 其他人工计算内容或透视图表，会被一并清空，见下方记录）。
-            if let Some(target) = wb.sheets.get_mut(pivot_sheet_idx) {
-                if let Some((max_row, max_col)) = target.cells.used_bounds() {
+            if let (true, Some(target)) = (pv_recomputed, wb.sheets.get_mut(pivot_sheet_idx)) {
+                // v334 ROOT-133a: 有 location ref 时只清该矩形(同 sheet 源数据不受影响);
+                // 取不到时退回 v156 的整个 used_bounds。
+                if let Some((lr1, lc1, lr2, lc2)) = pv_location {
+                    for r in lr1..=lr2 {
+                        for c in lc1..=lc2 {
+                            target.cells.set(r, c, roe_model::calc::CellValue::Empty);
+                        }
+                    }
+                } else if let Some((max_row, max_col)) = target.cells.used_bounds() {
                     for r in 0..=max_row {
                         for c in 0..=max_col {
                             target.cells.set(r, c, roe_model::calc::CellValue::Empty);
@@ -405,6 +794,7 @@ impl XlsxParser {
 /// 留空/false占位，非本次范围）。
 fn read_shared_strings<R: Read + std::io::Seek>(
     zip: &mut ZipArchive<R>,
+    theme_colors: &HashMap<String, Color>,
 ) -> Result<Vec<CellValue>, ParseError> {
     let xml = match read_zip_entry(zip, "xl/sharedStrings.xml") {
         Ok(s) => s,
@@ -434,6 +824,10 @@ fn read_shared_strings<R: Read + std::io::Seek>(
     // 直接套<t>没有<r>包裹的老式写法，或者根本还没进<si>）
     let mut current_run_text: Option<String> = None;
     let mut current_run_strike = false;
+    let mut current_run_bold = false;
+    let mut current_run_italic = false;
+    let mut current_run_underline = false;
+    let mut current_run_color: Option<String> = None;
     let mut in_r = false;
     let mut in_rpr = false;
 
@@ -450,12 +844,28 @@ fn read_shared_strings<R: Read + std::io::Seek>(
                     in_r = true;
                     current_run_text = Some(String::new());
                     current_run_strike = false;
+                    current_run_color = None;
+                    current_run_bold = false;
+                    current_run_italic = false;
+                    current_run_underline = false;
+                }
+                b"color" if in_rpr => {
+                    current_run_color = parse_color_attr_themed(&e, theme_colors);
                 }
                 b"rPr" if in_r => {
                     in_rpr = true;
                 }
                 b"strike" if in_rpr => {
                     current_run_strike = true;
+                }
+                b"b" if in_rpr => {
+                    current_run_bold = rpr_flag_on(&e);
+                }
+                b"i" if in_rpr => {
+                    current_run_italic = rpr_flag_on(&e);
+                }
+                b"u" if in_rpr => {
+                    current_run_underline = rpr_flag_on(&e);
                 }
                 // 没有<r>包裹、<si>直接套<t>的老式写法：也当作一个匿名run
                 // 收集文本，行为与"只有一个普通run"完全等价。
@@ -472,10 +882,11 @@ fn read_shared_strings<R: Read + std::io::Seek>(
                     if let Some(s) = current_run_text.take() {
                         current_runs.push(TextRun {
                             text: s,
-                            bold: false,
-                            italic: false,
-                            underline: false,
+                            bold: current_run_bold,
+                            italic: current_run_italic,
+                            underline: current_run_underline,
                             strikethrough: current_run_strike,
+                            color: current_run_color.take(),
                         });
                     }
                     in_r = false;
@@ -490,6 +901,7 @@ fn read_shared_strings<R: Read + std::io::Seek>(
                             italic: false,
                             underline: false,
                             strikethrough: false,
+                            color: None,
                         });
                     }
                 }
@@ -543,7 +955,10 @@ fn read_workbook_sheets<R: Read + std::io::Seek>(
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
                         b"name" => name = attr.unescape_value()?.into_owned(),
-                        b"r:id" => r_id = attr.unescape_value()?.into_owned(),
+                        // v345 P1: 前缀不一定是 r:(如 d3p1:id),按 ":id" 结尾匹配
+                        k if k == b"r:id" || k.ends_with(b":id") => {
+                            r_id = attr.unescape_value()?.into_owned()
+                        }
                         _ => {}
                     }
                 }
@@ -757,9 +1172,26 @@ fn read_worksheet<R: Read + std::io::Seek>(
     theme_colors: &HashMap<String, Color>,
 ) -> Result<Sheet, ParseError> {
     // 流式解析：直接从 zip entry 读取，不全量缓存 XML
+    // v328 ROOT-128: 先探测开头是否声明了带前缀的主命名空间(如 x:),罕见;命中才全量读入并规范化
+    let prefixed = {
+        let mut head = Vec::new();
+        let e = zip.by_name(path)
+            .map_err(|e| ParseError::Malformed(format!("zip entry '{path}' not found: {e}")))?;
+        e.take(4096).read_to_end(&mut head)?;
+        let h = String::from_utf8_lossy(&head);
+        normalize_main_ns_prefix(h.to_string()) != h
+    };
     let entry = zip.by_name(path)
         .map_err(|e| ParseError::Malformed(format!("zip entry '{path}' not found: {e}")))?;
-    let mut reader = Reader::from_reader(std::io::BufReader::new(entry));
+    let src: Box<dyn std::io::BufRead + '_> = if prefixed {
+        let mut raw = String::new();
+        let mut entry = entry;
+        entry.read_to_string(&mut raw)?;
+        Box::new(std::io::Cursor::new(normalize_main_ns_prefix(raw).into_bytes()))
+    } else {
+        Box::new(std::io::BufReader::new(entry))
+    };
+    let mut reader = Reader::from_reader(src);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -788,11 +1220,18 @@ fn read_worksheet<R: Read + std::io::Seek>(
     let mut merged_cells: Vec<roe_model::calc::MergedCell> = Vec::new();
     let mut cell_formats: std::collections::HashMap<(u32,u32), roe_model::calc::CellFormat> = std::collections::HashMap::new();
     let mut cond_formats: Vec<roe_model::calc::ConditionalFormatRule> = Vec::new();
+    let mut cond_priorities: Vec<u32> = Vec::new(); // v332 ROOT-126: 与 cond_formats 并行
     // 条件格式解析状态
     let mut cf_sqref = String::new();
+    let mut cf_text = String::new();
     let mut in_cf = false;
     let mut cf_type = String::new();
     let mut cf_operator = String::new();
+    let mut cf_rank = String::new();
+    let mut cf_percent = false;
+    let mut cf_bottom = false;
+    let mut cf_above = true;
+    let mut cf_equal_avg = false;
     let mut cf_formula: Vec<String> = Vec::new();
     let mut cf_dxf_id: Option<u32> = None;
     let mut in_cf_formula = false;
@@ -806,6 +1245,7 @@ fn read_worksheet<R: Read + std::io::Seek>(
     let mut cf_databar_direction = String::new();
     let mut cf_databar_bar_only = false;
     let mut cf_stop_if_true = false;
+    let mut cf_priority: u32 = u32::MAX; // v332 ROOT-126: 缺省视为最低优先级
     let mut cf_databar_gradient = true; // xlsx: gradient 默认 true (无 attr 视为 gradient)
     let mut cf_iconset_style = String::new();
     let mut cf_iconset_percent = true;
@@ -836,9 +1276,17 @@ fn read_worksheet<R: Read + std::io::Seek>(
     let mut shared_formula_templates: HashMap<u32, (String, u32, u32)> = HashMap::new();
     // 当前<f>标签的t="shared"标记 + si属性值（None表示当前不是共享公式）。
     let mut cur_f_shared_si: Option<u32> = None;
+    // v346: 自闭合 <cfRule .../>(如 duplicateValues)只产生 Event::Empty,没有 End,
+    // 规则会在 End 分支结算时丢失。置此标志后下一轮合成一个 </cfRule> 走同一段结算。
+    let mut pending_cf_end = false;
 
     loop {
-        let ev_cur = reader.read_event_into(&mut buf)?;
+        let ev_cur = if pending_cf_end {
+            pending_cf_end = false;
+            Event::End(quick_xml::events::BytesEnd::new("cfRule"))
+        } else {
+            reader.read_event_into(&mut buf)?
+        };
         let is_empty_evt = matches!(ev_cur, Event::Empty(_));
         match ev_cur {
             Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
@@ -1091,13 +1539,17 @@ fn read_worksheet<R: Read + std::io::Seek>(
                 b"cfRule" if in_cf => {
                     cf_type.clear();
                     cf_operator.clear();
+                    cf_text.clear();
                     cf_formula.clear();
+                    if is_empty_evt { pending_cf_end = true; }
                     cf_dxf_id = None;
                     cf_cfvos.clear();
                     cf_colors.clear();
                     cf_databar_direction.clear();
                     cf_databar_bar_only = false;
                     cf_stop_if_true = false;
+                    cf_priority = u32::MAX;
+                    cf_rank.clear(); cf_percent = false; cf_bottom = false; cf_above = true; cf_equal_avg = false;
                     cf_databar_gradient = true;
                     cf_iconset_style.clear();
                     cf_iconset_percent = true;
@@ -1107,8 +1559,15 @@ fn read_worksheet<R: Read + std::io::Seek>(
                         match attr.key.as_ref() {
                             b"type"     => { cf_type = attr.unescape_value().unwrap_or_default().into_owned(); }
                             b"operator" => { cf_operator = attr.unescape_value().unwrap_or_default().into_owned(); }
+                            b"text" => { cf_text = attr.unescape_value().unwrap_or_default().into_owned(); }
+                            b"rank" => { cf_rank = attr.unescape_value().unwrap_or_default().into_owned(); }
+                            b"percent" => { cf_percent = attr.unescape_value().map(|v| v == "1" || v == "true").unwrap_or(false); }
+                            b"bottom" => { cf_bottom = attr.unescape_value().map(|v| v == "1" || v == "true").unwrap_or(false); }
+                            b"aboveAverage" => { cf_above = attr.unescape_value().map(|v| v != "0" && v != "false").unwrap_or(true); }
+                            b"equalAverage" => { cf_equal_avg = attr.unescape_value().map(|v| v == "1" || v == "true").unwrap_or(false); }
                             b"dxfId"    => { cf_dxf_id = attr.unescape_value().ok().and_then(|v| v.parse().ok()); }
                             b"stopIfTrue" => { cf_stop_if_true = attr.unescape_value().map(|v| v == "1" || v == "true").unwrap_or(false); }
+                            b"priority" => { cf_priority = attr.unescape_value().ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX); }
                             _ => {}
                         }
                     }
@@ -1273,7 +1732,8 @@ fn read_worksheet<R: Read + std::io::Seek>(
                         match attr.key.as_ref() {
                             b"r" => {
                                 let addr = attr.unescape_value()?;
-                                cur_col = col_from_ref(&addr);
+                                // v354: r="4_2" 这类非法地址 WPS 忽略,按出现顺序放(tdf122336)
+                                if !addr.contains('_') { cur_col = col_from_ref(&addr); }
                             }
                             b"t" => {
                                 cur_type = CellType::from_str(&attr.unescape_value()?);
@@ -1424,7 +1884,23 @@ fn read_worksheet<R: Read + std::io::Seek>(
                         }
                         _ => {
                             // 原有逻辑：普通规则
-                            let condition = build_cf_condition(&cf_type, &cf_operator, &cf_formula);
+                            let mut condition = build_cf_condition(&cf_type, &cf_operator, &cf_formula);
+                            if cf_type == "top10" {
+                                let rank = if cf_rank.is_empty() { "10" } else { cf_rank.as_str() };
+                                condition = format!("top10:{}:{}:{}", rank, if cf_bottom { "bottom" } else { "top" }, if cf_percent { "pct" } else { "n" });
+                            } else if cf_type == "aboveAverage" {
+                                condition = format!("above_average:{}:{}", if cf_above { "above" } else { "below" }, if cf_equal_avg { "eq" } else { "ne" });
+                            }
+                            // v346: containsText 等规则要比的文字在 text 属性里,公式只是 Excel 生成的等价写法
+                            if !cf_text.is_empty() {
+                                match cf_type.as_str() {
+                                    "containsText"    => condition = format!("text_contains:{}", cf_text),
+                                    "notContainsText" => condition = format!("text_not_contains:{}", cf_text),
+                                    "beginsWith"      => condition = format!("begins_with:{}", cf_text),
+                                    "endsWith"        => condition = format!("ends_with:{}", cf_text),
+                                    _ => {}
+                                }
+                            }
                             let fmt = cf_dxf_id
                                 .and_then(|id| dxf_formats.get(id as usize))
                                 .cloned()
@@ -1443,7 +1919,9 @@ fn read_worksheet<R: Read + std::io::Seek>(
                                     range,
                                     kind: kind.clone(),
                                     stop_if_true: cf_stop_if_true,
+                                priority: cf_priority,
                                 });
+                                cond_priorities.push(cf_priority);
                             }
                         }
                     }
@@ -1536,6 +2014,22 @@ fn read_worksheet<R: Read + std::io::Seek>(
                     v_buf.push_str(&t);
                 }
             }
+            // v345 P1: CDATA 里的内联字符串/公式(如 <is><t><![CDATA[..]]></t></is>),
+            // 字节非法 UTF-8 时按 Latin-1 回退(部分生成器声明 UTF-8 实际写 Latin-1)
+            Event::CData(e) => {
+                let raw = e.into_inner();
+                let t: String = match std::str::from_utf8(&raw) {
+                    Ok(x) => x.to_string(),
+                    Err(_) => raw.iter().map(|&c| c as char).collect(),
+                };
+                if in_f {
+                    f_buf.push_str(&t);
+                } else if in_v {
+                    v_buf.push_str(&t);
+                } else if matches!(cur_type, CellType::InlineStr) {
+                    v_buf.push_str(&t);
+                }
+            }
             Event::Eof => break,
             _ => {}
         }
@@ -1555,6 +2049,15 @@ fn read_worksheet<R: Read + std::io::Seek>(
     let row_outline_level = map_to_dense_vec_u8(&row_outline_map);
     let col_style = map_to_dense_vec_option_cellformat(&col_style_map);
 
+    // v332 ROOT-126: 按 priority 升序稳定排序(与写出端 priority=i+1 的约定一致,
+    // 往返不倒置)。渲染层遍历时反向,让 priority 小者后画覆盖。
+    // x14 合并发生在本函数之外,追加的规则无 priority,留在末尾不受影响。
+    {
+        let mut paired: Vec<(u32, roe_model::calc::ConditionalFormatRule)> =
+            cond_priorities.into_iter().zip(cond_formats.into_iter()).collect();
+        paired.sort_by(|a, b| a.0.cmp(&b.0));
+        cond_formats = paired.into_iter().map(|(_, r)| r).collect();
+    }
     Ok(Sheet {
         tables: vec![],
         sparkline_groups: vec![],
@@ -1729,10 +2232,35 @@ fn strip_xlfn_prefix(f: &str) -> String {
     out
 }
 
+/// v340: 透视表隐藏项白名单里的数字文本,转成与 bridge 列字符串同口径的写法
+/// (整数无小数点,其余取最短往返写法)。非数字返回 None。
+fn normalize_pivot_number_text(_s: &str) -> Option<String> {
+    let f: f64 = _s.trim().parse().ok()?;
+    if !f.is_finite() {
+        return None;
+    }
+    Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { f.to_string() })
+}
+
 fn build_cell_value(t: &CellType, v: &str, f: &str, sst: &[CellValue]) -> CellValue {
     // 有公式优先存公式
     if !f.is_empty() {
-        return CellValue::Formula { source: format!("={}", strip_xlfn_prefix(f)), cached: Box::new(CellValue::Empty) };
+        // v340: 缓存值取自 <v>,按单元格类型解析(与非公式分支同口径);<v> 为空则 Empty
+        let cached = if v.is_empty() {
+            CellValue::Empty
+        } else {
+            match t {
+                CellType::SharedString => {
+                    let idx: usize = v.parse().unwrap_or(usize::MAX);
+                    sst.get(idx).cloned().unwrap_or(CellValue::Empty)
+                }
+                CellType::InlineStr | CellType::Formula => CellValue::Text(v.to_string()),
+                CellType::Bool => CellValue::Bool(v == "1"),
+                CellType::Error => CellValue::Error(parse_cell_error(v)),
+                CellType::Number => v.parse::<f64>().map(CellValue::Number).unwrap_or(CellValue::Empty),
+            }
+        };
+        return CellValue::Formula { source: format!("={}", strip_xlfn_prefix(f)), cached: Box::new(cached) };
     }
     if v.is_empty() {
         return CellValue::Empty;
@@ -2069,6 +2597,14 @@ fn parse_table_xml(xml: &str) -> Option<roe_model::calc::Table> {
         buf.clear();
     }
 
+    // v324 ROOT-090: 表格自带 autoFilter 的 filterColumn(值列表/颜色/自定义等)
+    // 复用工作表级解析函数,覆盖仅按 ref 构造的兜底结果
+    if auto_filter.is_some() {
+        if let Some(full) = parse_autofilter_from_xml(xml) {
+            auto_filter = Some(full);
+        }
+    }
+
     let range = range?;
     if display_name.is_empty() {
         return None;
@@ -2116,6 +2652,345 @@ mod table_style_tests {
         assert!(!t.show_last_column);
         assert!(t.show_row_stripes);
         assert!(!t.show_column_stripes);
+    }
+
+    /// v334 ROOT-133a(CellFormatsTest_1): 透视表与源数据同 sheet 时,
+    /// 加载后清空静态快照把整个 used_bounds(含 A1:D5 源数据)一起清掉。
+    /// 源数据 A1:D5 必须保留(B2=1, C4=4, D5=10)。
+    #[test]
+    fn v334_pivot_same_sheet_keeps_source_data() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_1_DataFieldInRow_RowLabelColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let num = |r: u32, c: u32| match sh.cells.get(r, c) {
+            roe_model::calc::CellValue::Number(n) => Some(n),
+            _ => None,
+        };
+        // 只断言未被透视表落点覆盖的 A1:D2(落点问题见 ROOT-142)
+        assert_eq!(num(1, 0), Some(1.0), "A2 源数据被清掉");
+        assert_eq!(num(1, 1), Some(1.0), "B2 源数据被清掉");
+        assert_eq!(num(1, 2), Some(3.0), "C2 源数据被清掉");
+        assert_eq!(num(1, 3), Some(7.0), "D2 源数据被清掉");
+    }
+
+    /// v354: 页字段落点——筛选区在主体上方(中间空一行),主体顶部 = location 左上角,不盖住同 sheet 源数据。
+    #[test]
+    fn v354_pivot_filter_area_placement() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_xlsx_pivot-table__many-fields-in-cache.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("应挂载透视表");
+        assert_eq!(pv.filter_fields.len(), 2);
+        assert_eq!(pv.base_row + pv.filter_fields.len() as u32, 10, "主体顶部应为 A11(0 起第 10 行)");
+        assert_eq!(pv.filter_row_start, 7, "筛选区应在第 8、9 行(0 起 7、8)");
+        let a1 = format!("{:?}", sh.cells.get(0, 0));
+        assert!(!a1.contains("F7"), "A1 源数据不应被筛选区覆盖: {}", a1);
+    }
+
+    /// v334 ROOT-142: 透视表落点必须取自 pivotTable 的 <location ref>(WPS 中为 G4:K7),
+    /// 不能写死在 A3,否则盖住同 sheet 源数据 A3:D5。
+    #[test]
+    fn v334_pivot_location_sets_base() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_1_DataFieldInRow_RowLabelColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert_eq!((pv.base_row, pv.base_col), (3, 6), "透视表左上角应为 G4(0-indexed 3,6)");
+        let num = |r: u32, c: u32| match sh.cells.get(r, c) {
+            roe_model::calc::CellValue::Number(n) => Some(n),
+            _ => None,
+        };
+        assert_eq!(num(3, 2), Some(4.0), "C4 源数据被透视表盖掉");
+        assert_eq!(num(4, 3), Some(10.0), "D5 源数据被透视表盖掉");
+    }
+
+    /// v334 ROOT-142b: 文件里 colGrandTotals="0" 必须回灌到重算后的 meta,
+    /// 否则右侧会多出不该有的总计列。
+    #[test]
+    fn v334_pivot_grand_total_flags_applied() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_1_DataFieldInRow_RowLabelColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert!(pv.row_grand_totals, "rowGrandTotals 未声明,应为默认 true");
+        assert!(!pv.col_grand_totals, "colGrandTotals=0 应回灌为 false");
+    }
+
+    /// v336 ROOT-142d: 样本 7 所有轴字段 defaultSubtotal="0",重算后行列小计都必须关,
+    /// 否则列树会多出 "X Total" 小计列、行树多出小计行。
+    #[test]
+    fn v336_pivot_default_subtotal_zero_applied() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_7_TwoRowTwoColumnFields_DataColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert!(pv.hide_row_subtotals, "行字段全部 defaultSubtotal=0,行小计应关");
+        assert!(pv.hide_col_subtotals, "列字段全部 defaultSubtotal=0,列小计应关");
+    }
+
+    /// v336 ROOT-142e: 行/列树只能包含数据里真实出现的路径,不能是各字段取值的笛卡尔积。
+    /// 样本 7:列 C×E 真实组合只有 4 对,全组合会得到 12 列。
+    #[test]
+    fn v336_pivot_tree_only_existing_paths() {
+        fn leaves(n: &roe_model::calc::PivotHeaderNode, pre: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+            for c in &n.children {
+                if c.is_subtotal { continue; }
+                pre.push(c.value.clone());
+                if c.children.is_empty() { out.push(pre.clone()); } else { leaves(c, pre, out); }
+                pre.pop();
+            }
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_7_TwoRowTwoColumnFields_DataColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        let mut cols = Vec::new();
+        leaves(&pv.col_tree, &mut Vec::new(), &mut cols);
+        assert_eq!(cols.len(), 4, "列叶子应为 4 个真实组合,实际 {:?}", cols);
+        let mut rows = Vec::new();
+        leaves(&pv.row_tree, &mut Vec::new(), &mut rows);
+        assert_eq!(rows.len(), 4, "行叶子应为 4 个真实组合,实际 {:?}", rows);
+    }
+
+    /// v336 ROOT-142g: 样本 6 行字段全部 fillDownLabels=1,重算后 repeat_labels 为真,
+    /// 且明细行的 A、B 列都重复写出标签。
+    #[test]
+    fn v336_pivot_repeat_labels_applied() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_6_SingleDataFieldInColumn_DataColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert!(pv.repeat_labels, "fillDownLabels 应回灌为 repeat_labels");
+        let txt = |r: u32, c: u32| match sh.cells.get(r, c) {
+            roe_model::calc::CellValue::Text(t) => t.to_string(),
+            roe_model::calc::CellValue::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(txt(6, 6), "1", "G7 应重复 A=1");
+        assert_eq!(txt(6, 7), "1", "H7 应重复 B=1");
+        assert_eq!(txt(6, 8), "7", "I7 为 D=7");
+        assert_eq!(txt(5, 6), "1", "G6(B 汇总行)应重复 A=1");
+    }
+
+    /// v339 C1: 日期行字段带隐藏项时,白名单里的缓存日期(ISO 文本)必须转成与路径键一致的序列号文本,
+    /// 否则白名单对不上、被兜底撤销,筛选失效(隐藏的 2016/1/8 会重新出现)。
+    #[test]
+    fn v339_date_hidden_item_filter_applied() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__pivottable_date_field_filter.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = &wb.sheets[0];
+        let txt = |r: u32, c: u32| format!("{:?}", sh.cells.get(r, c));
+        assert_eq!(txt(3, 0), "Text(\"42375\")", "A4 应是 42375");
+        assert_eq!(txt(3, 2), "Text(\"42375\")");
+        assert_eq!(txt(4, 0), "Empty", "42376 行应被隐藏项滤掉,A5 不应再有行标签");
+        assert_eq!(txt(5, 0), "Empty");
+    }
+
+    /// v339 C1 回归: 带 fieldGroup(groupItems) 的页字段,其 <item x> 指向 groupItems 下标而非 sharedItems 下标,
+    /// 在分组支持(C2)之前不能按 sharedItems 套用隐藏项,否则会筛错(tdf89139: WPS 选 ОКТ 得 Dept1=1/Dept2=1,
+    /// 误按 sharedItems[10]=2001-03-29 筛成只剩 Dept2)。这里只要求两个部门都还在。
+    #[test]
+    fn v354_grouped_page_field_filter_applied() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__tdf89139_pivot_table.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "pivot").expect("pivot sheet");
+        let mut all = String::new();
+        for r in 0..12u32 { for c in 0..4u32 {
+            all.push_str(&format!("{:?}|", sh.cells.get(r, c)));
+        }}
+        assert!(all.contains("Dept1"), "Dept1 不应被错误筛掉: {}", all);
+        assert!(all.contains("Dept2"), "Dept2 应保留: {}", all);
+        // v354: 页字段 Date 只留 10 月 => Dept1=1、Dept2=1、总计 2;未筛选时是 7/10/17
+        assert!(!all.contains("Number(17.0)"), "页字段月份筛选应生效,不应还是 17: {}", all);
+        assert!(all.contains("Number(2.0)"), "总计应为 2: {}", all);
+    }
+
+    /// v354: 两个值字段来自同一列但聚合不同(Sum / Count):第二列应为 Count,合计 7,第一列仍是 Sum(合计 < 7)。
+    #[test]
+    fn v354_two_data_fields_independent_agg() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_xlsx_pivot-table__two-data-fields.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.pivot.is_some()).expect("应有透视表 sheet");
+        let pv = sh.pivot.as_ref().unwrap();
+        let aggs: Vec<Option<String>> = pv.value_fields.iter().map(|f| f.agg.clone()).collect();
+        assert_eq!(aggs, vec![Some("sum".to_string()), Some("count".to_string())], "每字段聚合应保留: {:?}", aggs);
+        let mut all = String::new();
+        for r in 0..14u32 { for c in 0..3u32 {
+            all.push_str(&format!("{:?}|", sh.cells.get(r, c)));
+        }}
+        assert!(all.contains("Number(7.0)"), "Count 合计应为 7: {}", all);
+        assert!(all.contains("Number(1.0)"), "各行 Count 应为 1: {}", all);
+    }
+
+    /// v354: 单元格地址写成 列号_行号(4_2 = D2)时必须落在正确位置(tdf122336)。
+    #[test]
+    fn v354_underscore_cell_addr() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__tdf122336.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = &wb.sheets[0];
+        let mut all = String::new();
+        for r in 0..3u32 { for c in 0..12u32 { all.push_str(&format!("{:?}|", sh.cells.get(r, c))); } all.push('\n'); }
+        assert_eq!(format!("{:?}", sh.cells.get(0, 3)), "Text(\"Klantnaam\")", "D1 应为 Klantnaam: {}", all);
+        assert_eq!(format!("{:?}", sh.cells.get(1, 1)), "Text(\"11:30\")", "B2 应为 11:30: {}", all);
+        assert_eq!(format!("{:?}", sh.cells.get(1, 2)), "Text(\"14:30\")", "C2 应为 14:30: {}", all);
+        assert_eq!(format!("{:?}", sh.cells.get(1, 3)), "Text(\"Van Rompaey Marcus\")", "D2: {}", all);
+    }
+
+    /// v339 K: 同一 sheet 有两张透视表(A3:D9 与 F3:I9)时,必须确定性地选左上角最靠前的一张。
+    /// 此前遍历 HashMap 的 rels,每次进程启动取到哪张不固定,渲染抖动。
+    #[test]
+    fn v339_multi_pivot_sheet_picks_topleft_deterministically() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_xlsx_pivot-table__shared-dategroup.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.pivot.is_some()).expect("应有带透视表的 sheet");
+        // 选中 A3:D9 那张时,重算后 A 列 r3(0-indexed 行 3)是行字段名 "a";选中 F3:I9 那张时 A 列 r3 不是它
+        assert_eq!(format!("{:?}", sh.cells.get(3, 0)), "Text(\"a\")", "应选中 A3:D9 那张(A 列行字段名 a)");
+    }
+
+    /// v340: 真实的"重算失败保留静态快照"用例。把 forum 样本缓存定义里的 years 分组改成 days,
+    /// Jahre 不再被识别为可派生列,重算必报 ColumnNotFound,此时 A3、E8 的文件缓存值必须保留。
+    #[test]
+    fn v340_recompute_failure_keeps_static_snapshot_real() {
+        use std::io::{Read, Write};
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__forum-mso-de-104083.xlsx");
+        let data = std::fs::read(path).unwrap();
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        let mut out = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+            let opts = zip::write::SimpleFileOptions::default();
+            let mut patched = 0;
+            for i in 0..ar.len() {
+                let mut f = ar.by_index(i).unwrap();
+                let name = f.name().to_string();
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf).unwrap();
+                if name == "xl/pivotCache/pivotCacheDefinition1.xml" {
+                    let t = String::from_utf8(buf).unwrap();
+                    patched = t.matches("groupBy=\"years\"").count();
+                    buf = t.replace("groupBy=\"years\"", "groupBy=\"days\"").into_bytes();
+                }
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&buf).unwrap();
+            }
+            zw.finish().unwrap();
+            assert_eq!(patched, 1, "应恰好改到 1 处 years");
+        }
+        let wb = XlsxParser::parse(&out).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Tabelle1").expect("Tabelle1");
+        assert!(sh.pivot.is_none(), "重算应失败,不应挂载透视表元数据");
+        assert_ne!(format!("{:?}", sh.cells.get(2, 0)), "Empty", "A3 应保留文件缓存值");
+        assert_eq!(format!("{:?}", sh.cells.get(7, 4)), "Number(335475.0)", "E8 应保留文件缓存值");
+    }
+
+    /// v343d: 年份分组后的行标签不得套原日期格式(numFmtId=14),否则 1965 显示成 5/18/1905。
+    #[test]
+    fn v343d_year_group_row_label_not_date_formatted() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_xlsx_pivot-table__shared-dategroup.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.pivot.is_some()).expect("应有带透视表的 sheet");
+        let pv = sh.pivot.as_ref().unwrap();
+        assert!(pv.row_field_num_fmts.get("a").is_none(), "分组后的行字段 a 不应带日期格式码: {:?}", pv.row_field_num_fmts);
+    }
+
+    /// v343: 分组字段就是源表已有的日期列(shared-dategroup: a 列 groupBy=years)时,重算前把该列换成年份,
+    /// 行字段按年归并(1965/1989/2000/2004/2007),而不是 24 行逐日期明细(序列号 23754 等不应再出现)。
+    #[test]
+    fn v343_year_group_on_source_date_column() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_xlsx_pivot-table__shared-dategroup.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.pivot.is_some()).expect("应有带透视表的 sheet");
+        let mut all = String::new();
+        for r in 3..12u32 { all.push_str(&format!("{:?}|", sh.cells.get(r, 0))); }
+        for y in ["1965", "1989", "2000", "2004", "2007"] {
+            assert!(all.contains(y), "A 列应出现年份 {}: {}", y, all);
+        }
+        assert!(!all.contains("23754") && !all.contains("23878"), "不应再有逐日期明细: {}", all);
+    }
+    /// v339: 只有 1 个值字段时,文件里的 dataOnRows="1" 没有意义(写出端同样只在多值字段时才写),
+    /// 读入后 data_on_rows 必须为 false;否则会在数据区第一行多插一行值字段名,顶掉真实行标签。
+    #[test]
+    fn v339_single_value_field_ignores_data_on_rows() {
+        let load = |name: &str| {
+            let path = format!("{}/../test_samples/xlsx/{}.xlsx", env!("CARGO_MANIFEST_DIR"), name);
+            let data = std::fs::read(path).expect("read sample");
+            XlsxParser::parse(&data).expect("parse")
+        };
+        // string 样本:透视表左上角 (2,0),数据区第一行应是 Order ID=1 / United States / 4270
+        let wb = load("sc_data_xlsx__pivottable_string_field_filter");
+        let sh = &wb.sheets[0];
+        let pv = sh.pivot.as_ref().expect("应带透视表");
+        assert!(!pv.data_on_rows, "单值字段不应是 data_on_rows");
+        assert_eq!(format!("{:?}", sh.cells.get(3, 0)), "Text(\"1\")", "A4 应是真实行标签 1");
+        assert_eq!(format!("{:?}", sh.cells.get(3, 1)), "Text(\"United States\")");
+        // date 样本:A4 不能是值字段名
+        let wb = load("sc_data_xlsx__pivottable_date_field_filter");
+        let sh = &wb.sheets[0];
+        assert!(!sh.pivot.as_ref().expect("应带透视表").data_on_rows);
+        assert_ne!(format!("{:?}", sh.cells.get(3, 0)), "Text(\"Amount的Sum\")", "A4 不应是值字段名");
+    }
+
+    /// v334 ROOT-142b: 文件里 dataOnRows="1" 必须保留到重算后的 meta(值字段纵向展开),
+    /// 且 C、D 两个值字段各占一行:Sum of C 的数据在 H6:K6,Sum of D 在 H7:K7(0-indexed 行 5、6)。
+    #[test]
+    fn v334_pivot_data_on_rows_applied() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_1_DataFieldInRow_RowLabelColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert!(pv.data_on_rows, "dataOnRows=1 应回灌为 true");
+        let num = |r: u32, c: u32| match sh.cells.get(r, c) {
+            roe_model::calc::CellValue::Number(n) => Some(n),
+            _ => None,
+        };
+        assert_eq!(num(5, 7), Some(3.0), "H6 应为 A=1 的 Sum of C");
+        assert_eq!(num(6, 7), Some(7.0), "H7 应为 A=1 的 Sum of D");
+        assert_eq!(num(6, 10), Some(10.0), "K7 应为 A=4 的 Sum of D");
+    }
+
+    /// v334 ROOT-142c: 同 sheet 时重算不能把透视表静态快照读进数据源,
+    /// 否则列字段 A 会多出一个空值节点,右侧多一列 0.00。
+    #[test]
+    fn v334_pivot_same_sheet_snapshot_not_in_source() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test_samples/xlsx/sc_xlsx_pivot-table__PivotTableCellFormatsTest_1_DataFieldInRow_RowLabelColor.xlsx"
+        );
+        let data = std::fs::read(path).expect("read sample");
+        let wb = XlsxParser::parse(&data).expect("parse");
+        let sh = wb.sheets.iter().find(|s| s.name == "Sheet1").expect("Sheet1");
+        let pv = sh.pivot.as_ref().expect("Sheet1 应带透视表");
+        assert_eq!(pv.col_tree.children.len(), 4, "列字段 A 只有 1~4 四个值,不应多出空节点");
+        assert!(!matches!(sh.cells.get(4, 11), roe_model::calc::CellValue::Number(_)), "L5 不应有多余的 0");
+        assert!(!matches!(sh.cells.get(5, 11), roe_model::calc::CellValue::Number(_)), "L6 不应有多余的 0");
     }
 
     #[test]
@@ -2250,6 +3125,13 @@ fn parse_autofilter_from_xml(xml: &str) -> Option<roe_model::calc::AutoFilter> {
                                         show_button_zero = true;
                                     }
                                 }
+                                // ROOT-125 (v329): Excel 写法 hiddenButton="1" 等价于 showButton="0"
+                                b"hiddenButton" => {
+                                    let v = attr.unescape_value().unwrap_or_default();
+                                    if v.as_ref() == "1" || v.as_ref() == "true" {
+                                        show_button_zero = true;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -2268,7 +3150,18 @@ fn parse_autofilter_from_xml(xml: &str) -> Option<roe_model::calc::AutoFilter> {
                             }
                         }
                     }
-                    b"filters" => { in_filters = true; }
+                    b"filters" => {
+                        in_filters = true;
+                        // ROOT-129 (v329): <filters blank="1"/> 只筛选空白,也算该列已筛选
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"blank" {
+                                let v = attr.unescape_value().unwrap_or_default();
+                                if v.as_ref() == "1" || v.as_ref() == "true" {
+                                    if let Some(cid) = cur_col_id { other_filtered_cols.insert(cid); }
+                                }
+                            }
+                        }
+                    }
                     // v316 ROOT-082: 非值列表筛选也算"该列已筛选"
                     b"dateGroupItem" | b"colorFilter" | b"customFilters" | b"top10" | b"dynamicFilter" => {
                         if let Some(cid) = cur_col_id { other_filtered_cols.insert(cid); }
@@ -2357,6 +3250,55 @@ fn build_sparse_grid(col_data: HashMap<u32, Vec<(u32, CellValue)>>) -> SparseGri
     SparseGrid { cols }
 }
 
+
+/// v345 P1: 部分生成器写出的 xlsx,zip 条目名用反斜杠(xl\\workbook.xml)或全小写
+/// (xl\\sharedstrings.xml)。后面的读取代码都按标准名 by_name,所以这里统一规范化。
+/// 条目名本来就规范时返回 None(不重打包,零开销)。
+fn normalize_zip_entry_names(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write as _;
+    const CANON: &[&str] = &[
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/sharedStrings.xml",
+        "xl/styles.xml",
+        "xl/theme/theme1.xml",
+    ];
+    let mut src = ZipArchive::new(std::io::Cursor::new(data)).ok()?;
+    let mut names: Vec<String> = Vec::with_capacity(src.len());
+    let mut changed = false;
+    for i in 0..src.len() {
+        let orig = src.by_index(i).ok()?.name().to_string();
+        let mut fixed = orig.replace('\\', "/");
+        let lower = fixed.to_lowercase();
+        if let Some(c) = CANON.iter().find(|c| c.to_lowercase() == lower) {
+            fixed = c.to_string();
+        }
+        if fixed != orig {
+            changed = true;
+        }
+        names.push(fixed);
+    }
+    if !changed {
+        return None;
+    }
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (i, name) in names.iter().enumerate() {
+        let mut entry = src.by_index(i).ok()?;
+        if entry.is_dir() || name.ends_with('/') {
+            continue;
+        }
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
+        zw.start_file(name.as_str(), opts).ok()?;
+        zw.write_all(&buf).ok()?;
+    }
+    Some(zw.finish().ok()?.into_inner())
+}
+
 // ─── 辅助：ZIP 读文件 ─────────────────────────────────────────────────────────
 
 fn read_zip_entry<R: Read + std::io::Seek>(
@@ -2368,7 +3310,34 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     })?;
     let mut buf = String::new();
     entry.read_to_string(&mut buf)?;
-    Ok(buf)
+    Ok(normalize_main_ns_prefix(buf))
+}
+
+/// v328 ROOT-128: spreadsheetml 主命名空间若以前缀声明(如 Open XML SDK 的 `x:`),
+/// 把该前缀的元素标签改写为默认命名空间写法,使按字面标签名匹配的解析器可用。
+/// 未声明带前缀的主命名空间时原样返回。
+fn normalize_main_ns_prefix(xml: String) -> String {
+    const NS: &str = "=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"";
+    let mut search_from = 0usize;
+    while let Some(pos) = xml[search_from..].find("xmlns:") {
+        let abs = search_from + pos;
+        let rest = &xml[abs + 6..];
+        if let Some(eq) = rest.find('=') {
+            let prefix = &rest[..eq];
+            let valid = !prefix.is_empty()
+                && prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if valid && rest[eq..].starts_with(NS) {
+                let prefix = prefix.to_string();
+                let out = xml
+                    .replacen(&format!("xmlns:{prefix}{NS}"), &format!("xmlns{NS}"), 1)
+                    .replace(&format!("<{prefix}:"), "<")
+                    .replace(&format!("</{prefix}:"), "</");
+                return out;
+            }
+        }
+        search_from = abs + 6;
+    }
+    xml
 }
 
 // ─── 测试 ─────────────────────────────────────────────────────────────────────
@@ -2376,6 +3345,21 @@ fn read_zip_entry<R: Read + std::io::Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // v328 ROOT-128: 主命名空间带 x: 前缀(Open XML SDK 写法)的 xlsx 不应丢 sheet
+    #[test]
+    fn v328_prefixed_main_namespace_sheet_not_lost() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__tdf167689_xmlMaps_and_xmlColumnPr.xlsx");
+        let doc = crate::RoeDocument::open_xlsx_file(path).expect("parse");
+        match doc {
+            crate::RoeDocument::Calc(wb) => {
+                assert_eq!(wb.sheets.len(), 1, "sheet 数应为 1");
+                assert_eq!(wb.sheets[0].name, "Transaction Type");
+                assert!(wb.sheets[0].cells.get(0, 0) != roe_model::calc::CellValue::Empty, "A1 不应为空");
+            }
+            _ => panic!("not calc"),
+        }
+    }
 
     // PPTX-13(a) 验证：图例/网格线"是否存在"判断，替代此前硬编码 true, true
     // （xlsx.rs 与 pptx.rs 各自维护一份几乎相同的 parse_pptx_chart_xml，
@@ -2472,6 +3456,25 @@ mod tests {
     }
 
     #[test]
+    fn v326_chart_anchor_from_to_when_xfrm_missing() {
+        // 样本 sc_data_xlsx__chart_hyperlink:三张图都只有 twoCellAnchor 的 from/to
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a" xmlns:r="r"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>114300</xdr:rowOff></xdr:from><xdr:to><xdr:col>7</xdr:col><xdr:colOff>304800</xdr:colOff><xdr:row>19</xdr:row><xdr:rowOff>95250</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr/><a:graphic><a:graphicData><c:chart xmlns:c="c" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor><xdr:twoCellAnchor><xdr:from><xdr:col>8</xdr:col><xdr:colOff>466725</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>139700</xdr:rowOff></xdr:from><xdr:to><xdr:col>16</xdr:col><xdr:colOff>161925</xdr:colOff><xdr:row>19</xdr:row><xdr:rowOff>120650</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr/><a:graphic><a:graphicData><c:chart xmlns:c="c" r:id="rId2"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let entries = extract_chart_rids_from_drawing(xml);
+        let anchors = extract_chart_anchors_from_drawing(xml);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(anchors.len(), 2, "锚点数应与图表数一致");
+        assert_eq!(entries[0].3, 0, "xfrm 缺失时 cx 应为 0");
+        assert_eq!(
+            anchors[0],
+            Some(((0, 0, 4, 114300), (7, 304800, 19, 95250)))
+        );
+        assert_eq!(
+            anchors[1],
+            Some(((8, 466725, 4, 139700), (16, 161925, 19, 120650)))
+        );
+    }
+
+    #[test]
     fn test_extract_chart_rids_from_drawing_no_graphicframe_returns_empty() {
         let xml = r#"<?xml version="1.0"?>
 <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">
@@ -2513,6 +3516,83 @@ mod tests {
         assert_eq!(strip_xlfn_prefix("SUM(A1:A3)"), "SUM(A1:A3)");
         assert_eq!(strip_xlfn_prefix("MY_xlfn.F(1)"), "MY_xlfn.F(1)");
     }
+    #[test]
+    fn v340_pivot_number_whitelist_normalized() {
+        assert_eq!(normalize_pivot_number_text("0.66666666666666663").as_deref(), Some("0.6666666666666666"));
+        assert_eq!(normalize_pivot_number_text("0.5").as_deref(), Some("0.5"));
+        assert_eq!(normalize_pivot_number_text("2.0").as_deref(), Some("2"));
+        assert_eq!(normalize_pivot_number_text("abc"), None);
+    }
+
+    /// v340: 行字段含错误值(#DIV/0! 被隐藏)时,其余数字项不能被白名单误滤。WPS 为 3 行。
+    #[test]
+    fn v340_error_item_filter_keeps_numeric_rows() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__pivottable_error_item_filter.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let m = wb.sheets.iter().find_map(|s| s.pivot.as_ref()).expect("应带透视表");
+        let n = m.row_tree.children.iter().filter(|c| !c.is_subtotal).count();
+        assert_eq!(n, 3, "行项应为 0.5 / 0.666.. / 0.833..");
+    }
+
+    /// v340: 公式单元格必须带上文件里的缓存值(<v>),此前恒为 Empty。
+    #[test]
+    fn v340_formula_cell_keeps_cached_value() {
+        let v = build_cell_value(&CellType::Number, "42", "SUM(A1:A10)", &[]);
+        assert!(matches!(v, CellValue::Formula { ref cached, .. } if matches!(**cached, CellValue::Number(n) if n == 42.0)), "got {:?}", v);
+        let v = build_cell_value(&CellType::Formula, "abc", "A1&B1", &[]);
+        assert!(matches!(v, CellValue::Formula { ref cached, .. } if matches!(**cached, CellValue::Text(ref t) if t == "abc")), "got {:?}", v);
+        let v = build_cell_value(&CellType::Number, "", "A1", &[]);
+        assert!(matches!(v, CellValue::Formula { ref cached, .. } if matches!(**cached, CellValue::Empty)), "got {:?}", v);
+    }
+
+    #[test]
+    fn v340_forum_weeknum_cache_loaded() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__forum-mso-de-104083.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Matrix Abgänge").expect("源表");
+        match sh.cells.get(1, 3) {
+            CellValue::Formula { cached, .. } => assert!(matches!(*cached, CellValue::Number(n) if n == 2.0), "D2 缓存 {:?}", cached),
+            o => panic!("D2 应是公式: {:?}", o),
+        }
+    }
+
+    /// v342: forum 列字段为 Jahre/Quartale/Datum 三层,Jahre、Quartale 折叠后列字段被截成 [Jahre],
+    /// 但表头仍须保持 3 层(文件 firstDataRow=4):col_header_rows()==3,data_row_start==4,
+    /// 即首个数据行在绝对 0 起第 6 行(base_row=2)。
+    #[test]
+    fn v342_forum_header_layers() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__forum-mso-de-104083.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Tabelle1").expect("Tabelle1");
+        let pv = sh.pivot.as_ref().expect("应挂载透视表");
+        assert_eq!(pv.col_header_rows(), 3, "表头层数");
+        assert_eq!(pv.data_row_start, 4, "data_row_start");
+        assert_eq!(pv.base_row + pv.data_row_start, 6, "首个数据行绝对行号");
+    }
+
+    /// v342: forum 读入后,值字段格式码带千分位(numFmtId=168),行字段 KW 格式码为 "KW "00(numFmtId=165)。
+    #[test]
+    fn v342_forum_pivot_num_fmts_loaded() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__forum-mso-de-104083.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Tabelle1").expect("Tabelle1");
+        let pv = sh.pivot.as_ref().expect("应挂载透视表");
+        let v0 = pv.value_num_fmts.get(0).cloned().flatten().expect("值字段 0 应有格式码");
+        assert!(v0.contains("#,##0"), "值字段格式码 {:?}", v0);
+        assert_eq!(pv.row_field_num_fmts.get("KW").map(|s| s.as_str()), Some("\"KW \"00"));
+    }
+
+    /// v342: forum 的 rowHeaderCaption="KW"、colHeaderCaption="Datum" 读入 PivotMeta。
+    #[test]
+    fn v342_forum_header_captions_loaded() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../test_samples/xlsx/sc_data_xlsx__forum-mso-de-104083.xlsx");
+        let wb = XlsxParser::parse(&std::fs::read(path).unwrap()).unwrap();
+        let sh = wb.sheets.iter().find(|s| s.name == "Tabelle1").expect("Tabelle1");
+        let pv = sh.pivot.as_ref().expect("应挂载透视表");
+        assert_eq!(pv.row_header_caption.as_deref(), Some("KW"));
+        assert_eq!(pv.col_header_caption.as_deref(), Some("Datum"));
+    }
+
     #[test]
     fn test_build_cell_value_formula() {
         let v = build_cell_value(&CellType::Number, "42", "SUM(A1:A10)", &[]);
@@ -2722,6 +3802,28 @@ fn strip_chartex_fallback(xml: &str) -> String {
     out
 }
 
+/// v373:剔除含切片器(drawing/2010/slicer)的整段 mc:AlternateContent(Choice+Fallback)。
+/// WPS/Excel 写切片器时 Fallback 是一个"不支持切片器"的提示 sp,不剔除会被 collect_xlsx_shapes 读成形状。
+/// 不含 slicer 的 AlternateContent 原样保留。
+fn strip_slicer_alternate_content(xml: &str) -> String {
+    const OPEN: &str = "<mc:AlternateContent";
+    const CLOSE: &str = "</mc:AlternateContent>";
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(s) = rest.find(OPEN) {
+        let after = &rest[s..];
+        let e = match after.find(CLOSE) { Some(e) => e + CLOSE.len(), None => break };
+        let block = &after[..e];
+        out.push_str(&rest[..s]);
+        if !block.contains("drawing/2010/slicer") {
+            out.push_str(block);
+        }
+        rest = &after[e..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn chartex_xml_esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -2829,6 +3931,87 @@ fn inject_chartex_cache(
     }
     out.push_str(rest);
     out
+}
+
+/// v326 ROOT-108:图表所在 twoCellAnchor 的 from/to 单元格锚点,
+/// 顺序与 extract_chart_rids_from_drawing 返回的条目一一对应。
+/// 每项 = (from, to),各为 (col, colOff_emu, row, rowOff_emu);无锚点则为 None。
+type ChartAnchor = Option<((u32, i64, u32, i64), (u32, i64, u32, i64))>;
+fn extract_chart_anchors_from_drawing(xml: &str) -> Vec<ChartAnchor> {
+    use quick_xml::events::Event;
+    let mut results: Vec<ChartAnchor> = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_frame = false;
+    let mut has_rid = false;
+    let mut in_from = false;
+    let mut in_to = false;
+    let mut field: u8 = 0; // 1=col 2=colOff 3=row 4=rowOff
+    let mut cur = (0u32, 0i64, 0u32, 0i64);
+    let mut from: Option<(u32, i64, u32, i64)> = None;
+    let mut to: Option<(u32, i64, u32, i64)> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let name = e.local_name();
+                match name.as_ref() {
+                    b"twoCellAnchor" => { from = None; to = None; }
+                    b"from" => { in_from = true; cur = (0, 0, 0, 0); }
+                    b"to" => { in_to = true; cur = (0, 0, 0, 0); }
+                    b"col" if in_from || in_to => field = 1,
+                    b"colOff" if in_from || in_to => field = 2,
+                    b"row" if in_from || in_to => field = 3,
+                    b"rowOff" if in_from || in_to => field = 4,
+                    b"graphicFrame" => { in_frame = true; has_rid = false; }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_frame && e.local_name().as_ref() == b"chart" {
+                    for attr in e.attributes().flatten() {
+                        let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
+                        if (key == "r:id" || key.ends_with("}id"))
+                            && !attr.unescape_value().unwrap_or_default().is_empty()
+                        {
+                            has_rid = true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) if field != 0 => {
+                let txt = e.unescape().unwrap_or_default();
+                let v: i64 = txt.trim().parse().unwrap_or(0);
+                match field {
+                    1 => cur.0 = v.max(0) as u32,
+                    2 => cur.1 = v,
+                    3 => cur.2 = v.max(0) as u32,
+                    4 => cur.3 = v,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                match name.as_ref() {
+                    b"col" | b"colOff" | b"row" | b"rowOff" => field = 0,
+                    b"from" => { in_from = false; from = Some(cur); }
+                    b"to" => { in_to = false; to = Some(cur); }
+                    b"graphicFrame" => {
+                        if has_rid {
+                            results.push(match (from, to) {
+                                (Some(f), Some(t)) => Some((f, t)),
+                                _ => None,
+                            });
+                        }
+                        in_frame = false;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    results
 }
 
 fn extract_chart_rids_from_drawing(xml: &str) -> Vec<(String, i64, i64, i64, i64)> {
@@ -3046,6 +4229,29 @@ struct RawXlsxShape {
     rot: i32,
     flip_v: bool,
     fill_rgb: Option<(u8, u8, u8)>,
+    /// v324 ROOT-091: spPr solidFill 内 schemeClr 的主题色名及 lumMod/lumOff(已除以 100000)
+    fill_scheme: Option<String>,
+    fill_lum_mod: Option<f64>,
+    fill_lum_off: Option<f64>,
+    /// v324 ROOT-091: spPr <a:ln> 的线宽(EMU)、实色、显式 noFill
+    ln_w_emu: Option<f64>,
+    ln_rgb: Option<(u8, u8, u8)>,
+    ln_no_fill: bool,
+    /// v324 ROOT-091: txBody/bodyPr upright="1"
+    text_upright: bool,
+    /// v324 ROOT-091: bodyPr anchor="ctr"、首个 pPr algn="ctr"
+    text_anchor_ctr: bool,
+    /// v327: bodyPr lIns/tIns/rIns/bIns(pt),None 表示未写,collect 阶段用缺省值
+    text_inset_l: Option<f32>,
+    /// v327: bodyPr vert 0=横排 1=vert 2=vert270
+    text_vert: u8,
+    /// v327: 自身或所在组 hidden
+    hidden: bool,
+    text_inset_t: Option<f32>,
+    text_inset_r: Option<f32>,
+    text_inset_b: Option<f32>,
+    text_align_ctr: bool,
+    text_align_seen: bool,
     /// <xdr:style><a:fontRef><a:schemeClr val="..."/></a:fontRef></xdr:style>
     /// 求出的兜底文字色：当某个 run 自身没有 <a:rPr><a:solidFill> 时使用。
     /// 参照 testShapeAutofit 样本核实：run 的 rPr 完全没写颜色，真实白色
@@ -3057,12 +4263,24 @@ struct RawXlsxShape {
     /// solidFill，真实蓝色填充完全来自 style fillRef 继承，与
     /// style_font_rgb 同一模式）。
     style_fill_rgb: Option<(u8, u8, u8)>,
+    /// v327: fillRef 内 schemeClr 的主题色名(collect 阶段按真实主题取色,style_fill_rgb 只作兜底)
+    style_fill_scheme: Option<String>,
+    /// v327: <xdr:style><a:lnRef idx=N><a:schemeClr val=..><a:shade val=../> 的线样式序号、主题色名、shade(已除以 100000)
+    ln_ref_idx: u32,
+    /// v327: spPr <a:ln> 内 schemeClr 的主题色名及 lumMod/lumOff
+    ln_scheme: Option<String>,
+    ln_lum_mod: Option<f64>,
+    ln_lum_off: Option<f64>,
+    ln_ref_scheme: Option<String>,
+    ln_ref_shade: Option<f64>,
     /// 按 <a:p> 段落分组的 run 列表：外层 Vec 是段落，内层 Vec 是该段落
     /// 内按顺序出现的 run。(text, size_pt, bold, spc_emu, color_rgb)。
     /// color_rgb 是 run 自身 <a:rPr><a:solidFill> 求出的颜色，None 表示
     /// 该 run 没有显式颜色，组装阶段需要 fallback 到 style_font_rgb，
     /// 再 fallback 到黑色。
     text_runs: Vec<Vec<(String, f32, bool, f32, Option<(u8, u8, u8)>)>>,
+    /// v327: 与 text_runs 并行,每个 run 的 schemeClr 主题色名及 lumMod/lumOff(collect 阶段按真实主题取色)
+    text_run_schemes: Vec<Vec<Option<(String, Option<f64>, Option<f64>)>>>,
     /// ROOT-053/054任务B：<xdr:twoCellAnchor><xdr:from>/<xdr:to> 单元格
     /// 锚点。testShapeDisplacementOnRotationImport样本核实：该样本
     /// a:xfrm off/ext 全为0（不可用），真实位置尺寸只能从 from/to 两个
@@ -3098,6 +4316,8 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
     reader.config_mut().trim_text(true);
 
     let mut in_sp = false;
+    let mut grp_hidden_stack: Vec<bool> = Vec::new(); // v327: 组隐藏栈
+    let mut in_grp_header = false;                    // v327: 在 grpSp 的 nvGrpSpPr 内(cNvPr 属于组)
     let mut in_sppr = false;
     let mut in_av_lst = false;
     let mut in_tx_body = false;
@@ -3106,7 +4326,11 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
     let mut in_ln = false;
     let mut in_style = false;      // 在 <xdr:style> 内
     let mut in_font_ref = false;   // 在 <xdr:style><a:fontRef> 内
+    let mut in_ln_ref = false;     // v327: 在 <xdr:style><a:lnRef> 内
     let mut in_fill_ref = false;   // 在 <xdr:style><a:fillRef> 内
+    let mut in_ufill = false;      // v327: 在 <a:uFill> 内(下划线色,不得影响文字色)
+    let mut cur_run_scheme: Option<(String, Option<f64>, Option<f64>)> = None;
+    let mut cur_para_run_schemes: Vec<Option<(String, Option<f64>, Option<f64>)>> = Vec::new();
     let mut in_run_fill = false;   // 在 <a:rPr>/<a:endParaRPr> 的 <a:solidFill> 内
     let mut in_p = false;          // 在 <a:p> 段落内（txBody 内）
     // ROOT-053/054任务B：<xdr:twoCellAnchor><xdr:from>/<xdr:to> 与 <xdr:sp>
@@ -3142,6 +4366,17 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                 let name = e.local_name();
                 let name_ref = name.as_ref();
                 match name_ref {
+                    b"grpSp" => { grp_hidden_stack.push(false); in_grp_header = true; }
+                    b"grpSpPr" => { in_grp_header = false; }
+                    b"cNvPr" if in_grp_header || in_sp => {
+                        let hidden = attr_str_local(e, b"hidden")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                        if hidden {
+                            if in_sp { cur.hidden = true; }
+                            else if let Some(top) = grp_hidden_stack.last_mut() { *top = true; }
+                        }
+                    }
                     b"sp" => {
                         in_sp = true;
                         cur = RawXlsxShape::default();
@@ -3200,9 +4435,61 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                             }
                         }
                     }
-                    b"ln" if in_sppr => { in_ln = true; }
+                    b"ln" if in_sppr => {
+                        in_ln = true;
+                        cur.ln_w_emu = attr_str_local(e, b"w").and_then(|v| v.parse::<f64>().ok());
+                    }
+                    b"noFill" if in_ln => { cur.ln_no_fill = true; }
+                    b"bodyPr" if in_tx_body => {
+                        cur.text_anchor_ctr = attr_str_local(e, b"anchor").map(|v| v == "ctr").unwrap_or(false);
+                        let inset = |k: &[u8]| attr_str_local(e, k).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 12700.0);
+                        cur.text_vert = match attr_str_local(e, b"vert").as_deref() {
+                            Some("vert") => 1,
+                            Some("vert270") => 2,
+                            _ => 0,
+                        };
+                        cur.text_inset_l = inset(b"lIns");
+                        cur.text_inset_t = inset(b"tIns");
+                        cur.text_inset_r = inset(b"rIns");
+                        cur.text_inset_b = inset(b"bIns");
+                        cur.text_upright = attr_str_local(e, b"upright")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                    }
+                    b"srgbClr" if in_ln && !in_run_fill && !in_tx_body => {
+                        if let Some(hex) = attr_str_local(e, b"val") {
+                            let hex = hex.trim_start_matches('#');
+                            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                                cur.ln_rgb = Some((((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8));
+                            }
+                        }
+                    }
+                    b"schemeClr" if in_ln && !in_tx_body => {
+                        if let Some(val) = attr_str_local(e, b"val") {
+                            cur.ln_scheme = Some(val);
+                            cur.ln_lum_mod = None;
+                            cur.ln_lum_off = None;
+                        }
+                    }
+                    b"lumMod" if in_ln && !in_tx_body => {
+                        cur.ln_lum_mod = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                    }
+                    b"lumOff" if in_ln && !in_tx_body => {
+                        cur.ln_lum_off = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                    }
                     b"solidFill" if in_sppr && !in_ln => { in_sp_fill = true; }
-                    b"solidFill" if in_tx_body => { in_run_fill = true; }
+                    b"uFill" if in_tx_body => { in_ufill = true; }
+                    b"solidFill" if in_tx_body && !in_ufill => { in_run_fill = true; }
+                    b"lumMod" if in_run_fill => {
+                        if let Some(sc) = cur_run_scheme.as_mut() {
+                            sc.1 = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                        }
+                    }
+                    b"lumOff" if in_run_fill => {
+                        if let Some(sc) = cur_run_scheme.as_mut() {
+                            sc.2 = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                        }
+                    }
                     b"srgbClr" if in_sp_fill => {
                         if let Some(hex) = attr_str_local(e, b"val") {
                             let hex = hex.trim_start_matches('#');
@@ -3211,8 +4498,15 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                             }
                         }
                     }
+                    b"lumMod" if in_sp_fill => {
+                        cur.fill_lum_mod = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                    }
+                    b"lumOff" if in_sp_fill => {
+                        cur.fill_lum_off = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                    }
                     b"schemeClr" if in_sp_fill => {
                         if let Some(val) = attr_str_local(e, b"val") {
+                            cur.fill_scheme = Some(val.clone());
                             cur.fill_rgb = Some(match val.as_str() {
                                 "lt1" | "bg1" | "lt2" | "bg2" => (255, 255, 255),
                                 "dk1" | "tx1" | "dk2" | "tx2" => (0, 0, 0),
@@ -3243,6 +4537,7 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                     }
                     b"schemeClr" if in_run_fill => {
                         if let Some(val) = attr_str_local(e, b"val") {
+                            cur_run_scheme = Some((val.clone(), None, None));
                             cur_run_color = Some(match val.as_str() {
                                 "lt1" | "bg1" | "lt2" | "bg2" => (255, 255, 255),
                                 "dk1" | "tx1" | "dk2" | "tx2" => (0, 0, 0),
@@ -3277,9 +4572,20 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                     // 见 RawXlsxShape.style_fill_rgb 字段文档（同 fontRef
                     // 一样的 style 继承模式，testShapeRotationImport 样本
                     // 核实确认）。
+                    b"lnRef" if in_style => {
+                        in_ln_ref = true;
+                        cur.ln_ref_idx = attr_str_local(e, b"idx").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                    }
+                    b"schemeClr" if in_ln_ref => {
+                        if let Some(val) = attr_str_local(e, b"val") { cur.ln_ref_scheme = Some(val); }
+                    }
+                    b"shade" if in_ln_ref => {
+                        cur.ln_ref_shade = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
+                    }
                     b"fillRef" if in_style => { in_fill_ref = true; }
                     b"schemeClr" if in_fill_ref => {
                         if let Some(val) = attr_str_local(e, b"val") {
+                            cur.style_fill_scheme = Some(val.clone());
                             cur.style_fill_rgb = Some(match val.as_str() {
                                 "lt1" | "bg1" | "lt2" | "bg2" => (255, 255, 255),
                                 "dk1" | "tx1" | "dk2" | "tx2" => (0, 0, 0),
@@ -3303,6 +4609,10 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                         }
                     }
                     b"txBody" if in_sp => { in_tx_body = true; }
+                    b"pPr" if in_tx_body && !cur.text_align_seen => {
+                        cur.text_align_seen = true;
+                        cur.text_align_ctr = attr_str_local(e, b"algn").map(|v| v == "ctr").unwrap_or(false);
+                    }
                     b"p" if in_tx_body => {
                         in_p = true;
                         cur_para_runs.clear();
@@ -3317,6 +4627,7 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(0.0);
                         cur_run_color = None;
+                        cur_run_scheme = None;
                     }
                     b"t" if in_tx_body => {
                         in_t = true;
@@ -3328,8 +4639,10 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
             Ok(Event::End(ref e)) => {
                 let name = e.local_name();
                 match name.as_ref() {
+                    b"grpSp" => { grp_hidden_stack.pop(); in_grp_header = false; }
                     b"sp" => {
                         if in_sp {
+                            cur.hidden = cur.hidden || grp_hidden_stack.iter().any(|h| *h);
                             results.push(cur.clone());
                         }
                         in_sp = false;
@@ -3337,21 +4650,25 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                     b"spPr" => { in_sppr = false; }
                     b"avLst" => { in_av_lst = false; }
                     b"ln" => { in_ln = false; }
-                    b"solidFill" => { in_sp_fill = false; in_run_fill = false; }
+                    b"uFill" => { in_ufill = false; }
+                    b"solidFill" => { in_sp_fill = false; if !in_ufill { in_run_fill = false; } }
                     b"style" => { in_style = false; }
                     b"fontRef" => { in_font_ref = false; }
                     b"fillRef" => { in_fill_ref = false; }
+                    b"lnRef" => { in_ln_ref = false; }
                     b"txBody" => { in_tx_body = false; }
                     b"p" if in_tx_body => {
                         in_p = false;
                         if !cur_para_runs.is_empty() {
                             cur.text_runs.push(std::mem::take(&mut cur_para_runs));
+                            cur.text_run_schemes.push(std::mem::take(&mut cur_para_run_schemes));
                         }
                     }
                     b"t" => {
                         in_t = false;
                         if !cur_text.is_empty() {
                             cur_para_runs.push((cur_text.clone(), cur_run_size_pt, cur_run_bold, cur_run_spc, cur_run_color));
+                            cur_para_run_schemes.push(cur_run_scheme.clone());
                         }
                     }
                     b"col" => { in_anchor_col = false; }
@@ -3495,7 +4812,7 @@ fn anchor_to_pt(sheet: &Sheet, anchor: (u32, i64, u32, i64)) -> (f32, f32) {
     (x_pt, y_pt)
 }
 
-fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet) {
+fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet, theme_colors: &HashMap<String, Color>) {
     use roe_model::calc::FloatingShape;
     use roe_model::common::{Color, FillStyle, ShapeGeometry};
     use roe_model::writer::{Paragraph, Run};
@@ -3594,7 +4911,14 @@ fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet) {
         // <a:fillRef> schemeClr 兜底（testShapeRotationImport样本核实：
         // spPr 内完全没有 solidFill，真实填充色靠 style fillRef 继承）。
         // 都没有则 fill 为 None（真正无填充的形状）。
-        let fill = raw.fill_rgb.or(raw.style_fill_rgb).map(|(r, g, b)| {
+        let themed_fill = raw.fill_scheme.as_deref().and_then(|n| {
+            resolve_scheme_fill(n, raw.fill_lum_mod, raw.fill_lum_off, theme_colors)
+        });
+        // v327: fillRef 的主题色按真实主题取,写死的 style_fill_rgb 只在主题查不到时兜底
+        let style_themed_fill = raw.style_fill_scheme.as_deref().and_then(|n| {
+            resolve_scheme_fill(n, None, None, theme_colors)
+        });
+        let fill = themed_fill.or(raw.fill_rgb).or(style_themed_fill).or(raw.style_fill_rgb).map(|(r, g, b)| {
             FillStyle::Solid(Color { r, g, b, a: 255 })
         });
 
@@ -3608,14 +4932,23 @@ fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet) {
         // schemeClr 兜底 > 黑色兜底。run没写颜色不代表渲染层该给黑色，
         // PowerPoint/Excel 允许颜色完全由 style fontRef 继承。
         let style_font_rgb = raw.style_font_rgb;
+        let text_align_ctr = raw.text_align_ctr;
+        let run_schemes = raw.text_run_schemes;
         let text_content: Vec<Paragraph> = raw
             .text_runs
             .into_iter()
-            .map(|para_runs| {
+            .enumerate()
+            .map(|(pi, para_runs)| {
                 let runs: Vec<Run> = para_runs
                     .into_iter()
-                    .map(|(text, size_pt, bold, _spc_emu, run_color)| {
-                        let (r, g, b) = run_color.or(style_font_rgb).unwrap_or((0, 0, 0));
+                    .enumerate()
+                    .map(|(ri, (text, size_pt, bold, _spc_emu, run_color))| {
+                        let themed_run = run_schemes
+                            .get(pi)
+                            .and_then(|v| v.get(ri))
+                            .and_then(|o| o.as_ref())
+                            .and_then(|(n, m, o)| resolve_scheme_fill(n, *m, *o, theme_colors));
+                        let (r, g, b) = themed_run.or(run_color).or(style_font_rgb).unwrap_or((0, 0, 0));
                         Run {
                             text,
                             font_size: Some(size_pt),
@@ -3627,12 +4960,45 @@ fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet) {
                     .collect();
                 Paragraph {
                     runs,
+                    alignment: if text_align_ctr { Some(roe_model::style::Alignment::Center) } else { None },
                     ..Default::default()
                 }
             })
             .collect();
 
-        sheet.floating_shapes.push(FloatingShape { stroke: None,
+        // v324 ROOT-091: 描边。显式 noFill 不兜底;有实色取实色;写了 w 无色则黑色兜底(同 pptx)
+        // v327: lnRef 主题色(未显式写 <a:ln> 实色时的兜底),idx=0 视为无线
+        let ln_ref_color = if raw.ln_ref_idx > 0 {
+            raw.ln_ref_scheme.as_deref()
+                .and_then(|n| resolve_scheme_fill(n, None, None, theme_colors))
+                .map(|c| match raw.ln_ref_shade { Some(f) => apply_shade(c, f), None => c })
+        } else { None };
+        let ln_ref_w_emu = match raw.ln_ref_idx { 1 => 6350.0, 2 => 12700.0, _ => 19050.0 };
+        let ln_themed = raw.ln_scheme.as_deref()
+            .and_then(|n| resolve_scheme_fill(n, raw.ln_lum_mod, raw.ln_lum_off, theme_colors));
+        let stroke = if raw.ln_no_fill && raw.ln_rgb.is_none() && ln_themed.is_none() {
+            None
+        } else if let Some((r, g, b)) = ln_themed.or(raw.ln_rgb) {
+            Some(roe_model::common::StrokeStyle {
+                color: Color { r, g, b, a: 255 },
+                width: raw.ln_w_emu.map(|w| (w / 12700.0) as f32).unwrap_or(0.75),
+            })
+        } else if let Some((r, g, b)) = ln_ref_color {
+            Some(roe_model::common::StrokeStyle {
+                color: Color { r, g, b, a: 255 },
+                width: (raw.ln_w_emu.unwrap_or(ln_ref_w_emu) / 12700.0) as f32,
+            })
+        } else {
+            raw.ln_w_emu.filter(|w| *w > 0.0).map(|w| roe_model::common::StrokeStyle {
+                color: Color { r: 0, g: 0, b: 0, a: 255 },
+                width: (w / 12700.0) as f32,
+            })
+        };
+        sheet.floating_shapes.push(FloatingShape { text_anchor_ctr: raw.text_anchor_ctr, text_upright: raw.text_upright, text_vert: raw.text_vert, hidden: raw.hidden, text_inset: {
+            let d = roe_model::calc::DEFAULT_TEXT_INSET;
+            [raw.text_inset_l.unwrap_or(d[0]), raw.text_inset_t.unwrap_or(d[1]),
+             raw.text_inset_r.unwrap_or(d[2]), raw.text_inset_b.unwrap_or(d[3])]
+        }, stroke,
             id: 0,
             x_pt,
             y_pt,
@@ -3663,6 +5029,33 @@ fn read_zip_entry_binary<R: Read + std::io::Seek>(
 }
 
 // ─── styles.xml 解析 ────────────────────────────────────────────────────────
+
+/// v342: styles.xml 的自定义 <numFmt numFmtId formatCode/> 表(透视表格式码反查用)
+fn read_num_fmt_map<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    let xml = match read_zip_entry(zip, "xl/styles.xml") { Ok(s) => s, Err(_) => return map };
+    let Some(s) = xml.find("<numFmts") else { return map };
+    let e = xml[s..].find("</numFmts>").map(|x| s + x).unwrap_or(xml.len());
+    let sec = &xml[s..e];
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let key = format!(" {}=\"", name);
+        let i = tag.find(&key)? + key.len();
+        let v = &tag[i..];
+        Some(v[..v.find('"')?].to_string())
+    };
+    let mut pos = 0usize;
+    while let Some(i) = sec[pos..].find("<numFmt ") {
+        let st = pos + i;
+        pos = st + "<numFmt ".len();
+        let end = sec[st..].find('>').map(|x| st + x).unwrap_or(sec.len());
+        let tag = &sec[st..end];
+        if let (Some(id), Some(code)) = (attr(tag, "numFmtId").and_then(|v| v.parse::<u32>().ok()), attr(tag, "formatCode")) {
+            let code = code.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+            map.insert(id, code);
+        }
+    }
+    map
+}
 
 /// 内置 numFmtId → 格式字符串（Excel 预定义，不在文件里）
 fn builtin_num_fmt(id: u32) -> Option<&'static str> {
@@ -3889,7 +5282,10 @@ fn read_styles<R: Read + std::io::Seek>(
                     }
                     // 先按无颜色结算；若随后出现 <color> 子元素，在 color 分支里原地补写颜色。
                     // style 为空（纯 <left/> 无 style 属性）视为"该边无边框"，记 None。
-                    let line = style.map(|s| roe_model::calc::BorderLine { style: s, color: None });
+                    // v357: style="none"/空串(WPS 导出常见)视为无边框,否则渲染层会按 1px 黑线画出
+                    let line = style
+                        .filter(|s| !s.is_empty() && s != "none")
+                        .map(|s| roe_model::calc::BorderLine { style: s, color: None });
                     match side {
                         "left" => cur_border_left = line,
                         "right" => cur_border_right = line,
@@ -3975,6 +5371,27 @@ fn read_styles<R: Read + std::io::Seek>(
                     }
                 }
                 b"font" if in_dxf => { in_font = true; }
+                // v354: dxf 字体的 <b/> <i/>(val="0"/"false" 表示关闭),tdf166413
+                b"b" if in_font && in_dxf => {
+                    let mut on = true;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"val" {
+                            let v = String::from_utf8_lossy(&attr.value).to_string();
+                            if v == "0" || v == "false" { on = false; }
+                        }
+                    }
+                    cur_dxf.bold = Some(on);
+                }
+                b"i" if in_font && in_dxf => {
+                    let mut on = true;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"val" {
+                            let v = String::from_utf8_lossy(&attr.value).to_string();
+                            if v == "0" || v == "false" { on = false; }
+                        }
+                    }
+                    cur_dxf.italic = Some(on);
+                }
                 b"color" if in_font && in_dxf => {
                     cur_font_color = parse_color_attr_themed(&e, theme_colors);
                 }
@@ -4039,8 +5456,10 @@ fn read_styles<R: Read + std::io::Seek>(
 
     // 反查 numFmtId → 格式字符串（自定义优先，其次内置表）
     let resolve_num_fmt = |id: u32| -> Option<String> {
-        if id == 0 { return None; }
+        // v327: 文件可以用 <numFmt numFmtId="0"> 重新定义内置编号（含 0），
+        // 所以必须先查自定义表；查不到时 0 才是常规（None）。
         if let Some(s) = custom_fmts.get(&id) { return Some(s.clone()); }
+        if id == 0 { return None; }
         builtin_num_fmt(id).map(|s| s.to_string())
     };
 
@@ -4154,9 +5573,12 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
     let mut rules: Vec<ConditionalFormatRule> = Vec::new();
 
     let mut cur_type = String::new();
+    let mut cur_priority: u32 = u32::MAX;
+    let mut cur_operator = String::new();
     let mut cur_dxf: Option<CellFormat> = None;
     let mut cur_sqref = String::new();
     let mut f_texts: Vec<String> = Vec::new();
+    let mut pending_rules: Vec<(String, CellFormat, u32)> = Vec::new();
 
     // ROOT-024: x14:iconSet 专用状态。iconSet 属性名 + 每个 x14:cfvo 的
     // (type属性, xm:f文本) 按出现顺序收集，与 f_texts（beginsWith/endsWith
@@ -4209,9 +5631,16 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                         cur_icon_style.clear();
                         icon_cfvo_types.clear();
                         icon_cfvo_vals.clear();
+                        cur_priority = u32::MAX;
+                        cur_operator.clear();
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"type" {
+                            let k = attr.key.local_name();
+                            if k.as_ref() == b"type" {
                                 cur_type = attr.unescape_value().unwrap_or_default().into_owned();
+                            } else if k.as_ref() == b"priority" {
+                                cur_priority = attr.unescape_value().ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+                            } else if k.as_ref() == b"operator" {
+                                cur_operator = attr.unescape_value().unwrap_or_default().into_owned();
                             }
                         }
                     }
@@ -4221,7 +5650,7 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                     }
                     b"bgColor" if in_dxf => {
                         if let Some(fmt) = cur_dxf.as_mut() {
-                            fmt.bg_color = parse_color_attr(e);
+                            fmt.bg_color = parse_color_attr_themed(e, theme_colors);
                         }
                     }
                     // ROOT-024: x14:iconSet iconSet="3Triangles" 等，属性名即图标样式
@@ -4406,6 +5835,23 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                     b"dxf" => { in_dxf = false; }
                     b"cfRule" => {
                         in_cf_rule = false;
+                        // v349: 每条 cfRule 在自己的 End 事件里保存条件,
+                        // 避免同一 conditionalFormatting 块内多条规则互相覆盖。
+                        {
+                            let unq = |v: &String| v.trim().trim_matches('"').to_string();
+                            let condition = match cur_type.as_str() {
+                                "beginsWith" => f_texts.get(1).map(|v| format!("begins_with:{}", unq(v))),
+                                "endsWith" => f_texts.get(1).map(|v| format!("ends_with:{}", unq(v))),
+                                "containsText" => f_texts.get(1).map(|v| format!("text_contains:{}", unq(v))),
+                                "notContainsText" => f_texts.get(1).map(|v| format!("text_not_contains:{}", unq(v))),
+                                "expression" => f_texts.get(0).map(|v| format!("expr:{}", v.trim())),
+                                "cellIs" => f_texts.get(0).map(|v| build_cf_condition("cellIs", &cur_operator, &[v.trim().to_string(), f_texts.get(1).map(|x| x.trim().to_string()).unwrap_or_default()])),
+                                _ => None,
+                            };
+                            if let (Some(condition), Some(fmt)) = (condition, cur_dxf.clone()) {
+                                pending_rules.push((condition, fmt, cur_priority));
+                            }
+                        }
                     }
                     b"conditionalFormatting" => {
                         // 修复：<xm:sqref> 在 XML 里是 </x14:cfRule> 结束之后、
@@ -4417,16 +5863,8 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                         // sqref 已经读到。
                         // f_texts[1]（第二个<xm:f>）是去引号后的比较值，
                         // LibreOffice导出风格：LEFT(A1,LEN("+"))="+" 配合 "+"
-                        let condition = match cur_type.as_str() {
-                            "beginsWith" => f_texts.get(1).map(|v| {
-                                format!("begins_with:{}", v.trim().trim_matches('"'))
-                            }),
-                            "endsWith" => f_texts.get(1).map(|v| {
-                                format!("ends_with:{}", v.trim().trim_matches('"'))
-                            }),
-                            _ => None,
-                        };
-                        if let (Some(condition), Some(fmt)) = (condition, cur_dxf.clone()) {
+                        // v349: 套用 sqref,产出本块内所有已结算的规则(多规则块)
+                        for (condition, fmt, prio) in pending_rules.drain(..) {
                             for sq in cur_sqref.split_whitespace() {
                                 if let Some(range) = parse_cell_range(sq) {
                                     rules.push(ConditionalFormatRule {
@@ -4436,6 +5874,7 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                                             format: fmt.clone(),
                                         },
                                         stop_if_true: false,
+                                        priority: prio,
                                     });
                                 }
                             }
@@ -4491,6 +5930,7 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                                             axis_position: axis_position.clone(),
                                         },
                                         stop_if_true: false,
+                                        priority: u32::MAX,
                                     });
                                 }
                             }
@@ -4527,6 +5967,7 @@ fn parse_x14_cond_formats_from_xml(xml: &str, theme_colors: &HashMap<String, Col
                                                 tier_overrides: tier_overrides.clone(),
                                             },
                                             stop_if_true: false,
+                                            priority: u32::MAX,
                                         });
                                     }
                                 }
@@ -4843,9 +6284,30 @@ fn parse_color_attr_themed(
             _ => {}
         }
     }
+    if theme_idx.is_none() {
+        // ROOT-129: indexed 色(Excel 标准调色板 0-63);64/65 等系统色不映射,保持 None
+        for attr in e.attributes().flatten() {
+            if attr.key.as_ref() == b"indexed" {
+                let i = attr.unescape_value().ok().and_then(|v| v.parse::<usize>().ok())?;
+                return INDEXED_PALETTE.get(i).map(|c| format!("#{}", c));
+            }
+        }
+    }
     let idx = theme_idx?;
     resolve_theme_color(idx, tint, theme_colors)
 }
+
+/// Excel 标准索引色板(0-63),0-7 与 8-15 为同一组基础色的重复定义。
+const INDEXED_PALETTE: [&str; 64] = [
+    "000000","FFFFFF","FF0000","00FF00","0000FF","FFFF00","FF00FF","00FFFF",
+    "000000","FFFFFF","FF0000","00FF00","0000FF","FFFF00","FF00FF","00FFFF",
+    "800000","008000","000080","808000","800080","008080","C0C0C0","808080",
+    "9999FF","993366","FFFFCC","CCFFFF","660066","FF8080","0066CC","CCCCFF",
+    "000080","FF00FF","FFFF00","00FFFF","800080","800000","008080","0000FF",
+    "00CCFF","CCFFFF","CCFFCC","FFFF99","99CCFF","FF99CC","CC99FF","FFCC99",
+    "3366FF","33CCCC","99CC00","FFCC00","FF9900","FF6600","666699","969696",
+    "003366","339966","003300","333300","993300","993366","333399","333333",
+];
 
 #[cfg(test)]
 mod test_a2a {
@@ -5017,6 +6479,102 @@ mod test_a2b {
             Some("yyyy-mm-dd".to_string())
         ); // numFmtId=164 自定义
         println!("read_styles ✓");
+    }
+
+    #[test]
+    fn v327_numfmt_id0_custom_override() {
+        // xf_default_values 样本：文件里 <numFmt numFmtId="0"> 把内置编号 0 重新定义成日期格式，
+        // 引用 id=0 的 xf 必须拿到自定义格式；没有自定义定义时 id=0 仍是常规（None）。
+        let with_override = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="2">
+    <numFmt numFmtId="0" formatCode="dd\.mm\.yyyy"/>
+    <numFmt numFmtId="1" formatCode="#,##0.00;[Red]\-#,##0.00"/>
+  </numFmts>
+  <cellXfs count="2">
+    <xf numFmtId="0"/>
+    <xf numFmtId="1"/>
+  </cellXfs>
+</styleSheet>"##;
+        let without_override = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="1">
+    <xf numFmtId="0"/>
+  </cellXfs>
+</styleSheet>"##;
+
+        use std::io::{Cursor, Write};
+        let read = |xml: &str| {
+            let mut buf = Vec::new();
+            {
+                let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+                let opts = zip::write::FileOptions::<()>::default();
+                zip.start_file("xl/styles.xml", opts).unwrap();
+                zip.write_all(xml.as_bytes()).unwrap();
+                zip.finish().unwrap();
+            }
+            let mut zip = zip::ZipArchive::new(Cursor::new(&buf)).unwrap();
+            read_styles(&mut zip, &HashMap::new()).unwrap().0
+        };
+
+        let fmts = read(with_override);
+        assert_eq!(
+            fmts[0].as_ref().and_then(|f| f.num_format.clone()),
+            Some(r"dd\.mm\.yyyy".to_string()),
+            "numFmtId=0 被文件自定义覆盖时必须取自定义格式"
+        );
+        assert_eq!(
+            fmts[1].as_ref().and_then(|f| f.num_format.clone()),
+            Some(r"#,##0.00;[Red]\-#,##0.00".to_string())
+        );
+
+        let fmts = read(without_override);
+        assert!(fmts[0].is_none(), "无自定义定义时 numFmtId=0 仍是常规");
+    }
+
+    // v332 ROOT-126(tdf105272): 同一单元格被多条色阶覆盖时,Excel/WPS 以 priority
+    // 数字小者为准。渲染按 cond_formats 顺序后画覆盖先画,所以解析后
+    // priority 小的规则必须排在后面。
+    #[test]
+    fn v332_cond_formats_sorted_by_priority_desc() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+ <sheetData>
+  <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>
+ </sheetData>
+ <conditionalFormatting sqref="A1:B1">
+  <cfRule type="colorScale" priority="15">
+   <colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FF111111"/><color rgb="FF222222"/></colorScale>
+  </cfRule>
+ </conditionalFormatting>
+ <conditionalFormatting sqref="A1:B1">
+  <cfRule type="colorScale" priority="12">
+   <colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFF7128"/><color rgb="FFFFEF9C"/></colorScale>
+  </cfRule>
+ </conditionalFormatting>
+</worksheet>"#;
+        use std::io::{Cursor, Write};
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::FileOptions::<()>::default();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut zip = zip::ZipArchive::new(Cursor::new(&buf)).unwrap();
+        let sst: Vec<CellValue> = Vec::new();
+        let style_formats: Vec<Option<roe_model::calc::CellFormat>> = Vec::new();
+        let dxf_formats: Vec<roe_model::calc::CellFormat> = Vec::new();
+        let sheet = read_worksheet(&mut zip, "xl/worksheets/sheet1.xml", "Sheet1", &sst, &style_formats, &dxf_formats, &HashMap::new()).unwrap();
+        assert_eq!(sheet.cond_formats.len(), 2);
+        // 升序:第一条必须是 priority=12 的那条(min_color #FF7128)
+        match &sheet.cond_formats[0].kind {
+            roe_model::calc::ConditionalFormatKind::ColorScale { min_color, .. } => {
+                assert!(min_color.to_uppercase().contains("FF7128"), "got {}", min_color);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
     }
 
     #[test]
@@ -5280,6 +6838,14 @@ mod chartex_cache_tests {
         assert_eq!(extract_chart_rids_from_drawing(&clean).len(), 1);
         let other = r##"<mc:AlternateContent><mc:Choice Requires="x"><a/></mc:Choice><mc:Fallback><b/></mc:Fallback></mc:AlternateContent>"##;
         assert_eq!(strip_chartex_fallback(other), other);
+
+        // v373:slicer 的 AlternateContent 整段剔除;图表 graphicFrame 与其他 AlternateContent 保留
+        let sl = r##"<xdr:wsDr><xdr:twoCellAnchor><xdr:graphicFrame><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId1"/></a:graphicData></xdr:graphicFrame></xdr:twoCellAnchor><xdr:twoCellAnchor><xdr:from/><xdr:to/><mc:AlternateContent xmlns:mc="m"><mc:Choice Requires="a14"><xdr:graphicFrame><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer name="Category"/></a:graphicData></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp><a:t>This shape represents a slicer.</a:t></xdr:sp></mc:Fallback></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"##;
+        let cleaned = strip_slicer_alternate_content(sl);
+        assert!(!cleaned.contains("slicer"), "slicer 的 Choice 与 Fallback 应整段剔除");
+        assert!(!cleaned.contains("<xdr:sp>"), "Fallback 的 sp 应消失");
+        assert!(cleaned.contains("chart r:id=\"rId1\""), "图表 graphicFrame 应保留");
+        assert_eq!(strip_slicer_alternate_content(other), other, "不含 slicer 的内容原样不变");
     }
 
     /// ROE_XLSX_STAT_FILE=<xlsx> cargo test -p roe-parser --lib real_file_stat_chart_read -- --ignored --nocapture
@@ -5321,4 +6887,856 @@ mod tests_v316_autofilter {
         let af = parse_autofilter_from_xml(xml).expect("af");
         assert!(af.other_filtered_cols.contains(&0), "colorFilter 列应标记已筛选");
     }
+}
+
+#[cfg(test)]
+mod tests_v324_table_autofilter {
+    use super::*;
+
+    #[test]
+    fn v324_table_autofilter_color_filter_marks_filtered() {
+        let xml = r#"<table name="T1" displayName="T1" ref="A1:C11"><autoFilter ref="A1:C11"><filterColumn colId="1"><colorFilter dxfId="0" cellColor="0"/></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/><tableColumn id="3" name="c"/></tableColumns></table>"#;
+        let t = parse_table_xml(xml).expect("parse table");
+        let af = t.auto_filter.expect("table autoFilter");
+        assert!(af.other_filtered_cols.contains(&1), "表格 autoFilter 的 colorFilter 列应标记已筛选");
+        assert!(!af.other_filtered_cols.contains(&0));
+    }
+
+    #[test]
+    fn v324_table_autofilter_value_filter_recorded() {
+        let xml = r#"<table name="T1" displayName="T1" ref="A1:C11"><autoFilter ref="A1:C11"><filterColumn colId="0"><filters><filter val="x"/></filters></filterColumn></autoFilter><tableColumns count="3"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/><tableColumn id="3" name="c"/></tableColumns></table>"#;
+        let t = parse_table_xml(xml).expect("parse table");
+        let af = t.auto_filter.expect("table autoFilter");
+        assert!(af.col_filters.contains_key(&0), "表格 autoFilter 的值列表筛选应记录");
+    }
+}
+
+
+/// v324 ROOT-091: 形状 solidFill 的 schemeClr 查主题色并应用 lumMod/lumOff(HSL 亮度)。
+fn resolve_scheme_fill(
+    name: &str,
+    lum_mod: Option<f64>,
+    lum_off: Option<f64>,
+    theme_colors: &HashMap<String, Color>,
+) -> Option<(u8, u8, u8)> {
+    let slot = match name {
+        "bg1" => "lt1",
+        "tx1" => "dk1",
+        "bg2" => "lt2",
+        "tx2" => "dk2",
+        o => o,
+    };
+    let c = *theme_colors.get(slot)?;
+    if lum_mod.is_none() && lum_off.is_none() {
+        return Some((c.r, c.g, c.b));
+    }
+    let (h, sat, l) = rgb_to_hsl([c.r, c.g, c.b]);
+    let new_l = (l * lum_mod.unwrap_or(1.0) + lum_off.unwrap_or(0.0)).clamp(0.0, 1.0);
+    let rgb = hsl_to_rgb(h, sat, new_l);
+    Some((rgb[0], rgb[1], rgb[2]))
+}
+
+/// v327: OOXML shade(线性 RGB 空间乘系数后转回 sRGB)。f=0.5 即变暗 50%。
+fn apply_shade(rgb: (u8, u8, u8), f: f64) -> (u8, u8, u8) {
+    let conv = |c: u8| -> u8 {
+        let x = c as f64 / 255.0;
+        let lin = if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        let l = (lin * f).clamp(0.0, 1.0);
+        let out = if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+        (out * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    (conv(rgb.0), conv(rgb.1), conv(rgb.2))
+}
+
+#[cfg(test)]
+mod tests_v324_shape_scheme_fill {
+    use super::*;
+
+    #[test]
+    fn v324_scheme_fill_accent6_lum() {
+        let mut m: HashMap<String, Color> = HashMap::new();
+        m.insert("accent6".to_string(), Color { r: 0xF7, g: 0x96, b: 0x46, a: 255 });
+        let (r, g, b) = resolve_scheme_fill("accent6", Some(0.4), Some(0.6), &m).expect("fill");
+        // 期望约 FCD5B5(浅橙)
+        assert!((r as i32 - 0xFC).abs() <= 3, "r={}", r);
+        assert!((g as i32 - 0xD5).abs() <= 3, "g={}", g);
+        assert!((b as i32 - 0xB5).abs() <= 3, "b={}", b);
+    }
+
+    #[test]
+    fn v324_shape_parse_records_scheme_and_lum() {
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>37</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>39</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="443" name="Text Box 136"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm rot="5400000"><a:off x="5822457" y="5452266"/><a:ext cx="263906" cy="1980000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent6"><a:lumMod val="40000"/><a:lumOff val="60000"/></a:schemeClr></a:solidFill></xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let shapes = extract_shapes_from_drawing(xml);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].fill_scheme.as_deref(), Some("accent6"));
+        assert_eq!(shapes[0].fill_lum_mod, Some(0.4));
+        assert_eq!(shapes[0].fill_lum_off, Some(0.6));
+    }
+}
+
+#[cfg(test)]
+mod tests_v324_shape_stroke {
+    use super::*;
+
+    #[test]
+    fn v324_shape_stroke_from_a_ln() {
+        let sp = |name: &str, xfrm: &str, fill: &str, ln: &str| {
+            format!(
+                r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="1" name="{name}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>{xfrm}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{fill}{ln}</xdr:spPr></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"#
+            )
+        };
+        let black_ln = r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill><a:round/><a:headEnd/><a:tailEnd/></a:ln>"#;
+        let nofill_ln = r#"<a:ln w="9525"><a:noFill/></a:ln>"#;
+        let xml = format!(
+            r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a">{}{}{}</xdr:wsDr>"#,
+            sp("Rectangle 4", r#"<a:xfrm><a:off x="2828925" y="5286375"/><a:ext cx="2009775" cy="3657600"/></a:xfrm>"#, "<a:noFill/>", black_ln),
+            sp("Text Box 136", r#"<a:xfrm rot="5400000"><a:off x="5824178" y="5706467"/><a:ext cx="257952" cy="1980000"/></a:xfrm>"#, r#"<a:solidFill><a:srgbClr val="FF9900"/></a:solidFill>"#, nofill_ln),
+            sp("Line 134", r#"<a:xfrm rot="5400000" flipV="1"><a:off x="4791076" y="6684539"/><a:ext cx="0" cy="516732"/></a:xfrm>"#, "<a:noFill/>", black_ln),
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &HashMap::new());
+        let mut fails: Vec<String> = Vec::new();
+        if sheet.floating_shapes.len() != 3 {
+            fails.push(format!("形状数: 期望 3,得到 {}", sheet.floating_shapes.len()));
+        }
+        let black = |s: &roe_model::calc::FloatingShape| match &s.stroke {
+            Some(st) => st.color.r == 0 && st.color.g == 0 && st.color.b == 0 && (st.width - 0.75).abs() < 0.01,
+            None => false,
+        };
+        let names = ["Rectangle 4(应有黑色0.75pt描边)", "Text Box 136(应无描边)", "Line 134(应有黑色0.75pt描边)"];
+        for (i, s) in sheet.floating_shapes.iter().enumerate().take(3) {
+            let ok = if i == 1 { s.stroke.is_none() } else { black(s) };
+            if !ok {
+                fails.push(format!("{}: 实际 stroke={:?}", names[i], s.stroke));
+            }
+        }
+        assert!(fails.is_empty(), "失败项:\n{}", fails.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests_v324_shape_upright {
+    use super::*;
+
+    #[test]
+    fn v324_shape_upright_parsed() {
+        let sp = |upright: &str| format!(
+            r#"<xdr:twoCellAnchor><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="1" name="T"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm rot="5400000"><a:off x="1" y="1"/><a:ext cx="257952" cy="1980000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr vert="horz" {upright}/><a:p><a:r><a:t>x</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>"#
+        );
+        let xml = format!(r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a">{}{}</xdr:wsDr>"#, sp(r#"upright="1""#), sp(""));
+        let shapes = extract_shapes_from_drawing(&xml);
+        assert_eq!(shapes.len(), 2);
+        assert!(shapes[0].text_upright, "upright=1 应为 true");
+        assert!(!shapes[1].text_upright, "未写 upright 应为 false");
+    }
+}
+
+#[cfg(test)]
+mod tests_v324_shape_center {
+    use super::*;
+
+    #[test]
+    fn v324_shape_center_parsed() {
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="1" name="T"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1" y="1"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody><a:bodyPr anchor="ctr"/><a:p><a:pPr algn="ctr"/><a:r><a:t>x</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let shapes = extract_shapes_from_drawing(xml);
+        assert_eq!(shapes.len(), 1);
+        assert!(shapes[0].text_anchor_ctr, "anchor=ctr");
+        assert!(shapes[0].text_align_ctr, "algn=ctr");
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(xml, &mut sheet, &HashMap::new());
+        let sh = &sheet.floating_shapes[0];
+        assert!(sh.text_anchor_ctr);
+        assert!(matches!(sh.text_content[0].alignment, Some(roe_model::style::Alignment::Center)), "段落应为居中");
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_style_fill_theme {
+    use super::*;
+
+    #[test]
+    fn v327_style_fillref_uses_theme_color() {
+        // tdf147014: spPr 内无填充,填充只来自 <xdr:style><a:fillRef idx="1"><a:schemeClr val="accent1"/>。
+        // 主题 accent1=5B9BD5,必须取主题色,而不是写死的 4472C4。
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>38100</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>38100</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>323850</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>809625</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Rectangle 1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1866900" y="2343150"/><a:ext cx="1504950" cy="1924050"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US" sz="1100"/></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let mut theme: HashMap<String, Color> = HashMap::new();
+        theme.insert("accent1".to_string(), Color { r: 0x5B, g: 0x9B, b: 0xD5, a: 255 });
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(xml, &mut sheet, &theme);
+        assert_eq!(sheet.floating_shapes.len(), 1);
+        match &sheet.floating_shapes[0].fill {
+            Some(roe_model::common::FillStyle::Solid(c)) => {
+                assert_eq!((c.r, c.g, c.b), (0x5B, 0x9B, 0xD5), "fillRef 应取主题 accent1");
+            }
+            other => panic!("填充不是纯色: {:?}", other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_style_ln_theme {
+    use super::*;
+
+    #[test]
+    fn v327_style_lnref_uses_theme_color_and_shade() {
+        // tdf147014: spPr 内无 <a:ln>,描边只来自 <xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/>。
+        // 期望: 线宽 1pt(主题第 2 项 12700 EMU),颜色 = accent1(5B9BD5) 线性空间 shade 50% ≈ 41719C。
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>3</xdr:col><xdr:colOff>38100</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>38100</xdr:rowOff></xdr:from><xdr:to><xdr:col>5</xdr:col><xdr:colOff>323850</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>809625</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Rectangle 1"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="1866900" y="2343150"/><a:ext cx="1504950" cy="1924050"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:style><a:lnRef idx="2"><a:schemeClr val="accent1"><a:shade val="50000"/></a:schemeClr></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US" sz="1100"/></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let mut theme: HashMap<String, Color> = HashMap::new();
+        theme.insert("accent1".to_string(), Color { r: 0x5B, g: 0x9B, b: 0xD5, a: 255 });
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(xml, &mut sheet, &theme);
+        assert_eq!(sheet.floating_shapes.len(), 1);
+        let st = sheet.floating_shapes[0].stroke.as_ref().expect("lnRef 应产生描边");
+        assert!((st.width - 1.0).abs() < 0.01, "线宽应为 1pt, 实际 {}", st.width);
+        let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
+        assert!(
+            near(st.color.r, 0x41) && near(st.color.g, 0x71) && near(st.color.b, 0x9C),
+            "颜色应约为 41719C, 实际 ({}, {}, {})", st.color.r, st.color.g, st.color.b
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_underline_color {
+    use super::*;
+
+    fn theme() -> HashMap<String, Color> {
+        let mut t: HashMap<String, Color> = HashMap::new();
+        let mut ins = |k: &str, r: u8, g: u8, b: u8| { t.insert(k.to_string(), Color { r, g, b, a: 255 }); };
+        ins("dk1", 0, 0, 0);
+        ins("lt1", 255, 255, 255);
+        ins("dk2", 0x1F, 0x49, 0x7D);
+        ins("lt2", 0xEE, 0xEC, 0xE1);
+        ins("accent3", 0x9B, 0xBB, 0x59);
+        t
+    }
+
+    fn shape_xml(fill: &str, ln: &str, rpr: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="3" name="TextBox 2"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="4238625" y="641985"/><a:ext cx="1476375" cy="558165"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{fill}{ln}</xdr:spPr><xdr:style><a:lnRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:lnRef><a:fillRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:fillRef><a:effectRef idx="0"><a:scrgbClr r="0" g="0" b="0"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="dk1"/></a:fontRef></xdr:style><xdr:txBody><a:bodyPr wrap="square" anchor="t"/><a:lstStyle/><a:p><a:r>{rpr}<a:t>Text Box</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+        )
+    }
+
+    fn near(a: u8, b: u8, tol: i32) -> bool { (a as i32 - b as i32).abs() <= tol }
+
+    #[test]
+    fn v327_ul_ln_scheme_color() {
+        // underlineColor 上框: a:ln 内 schemeClr accent3 -> 9BBB59, 线宽 9525 EMU = 0.75pt
+        let xml = shape_xml(
+            r#"<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>"#,
+            r#"<a:ln w="9525" cmpd="sng"><a:solidFill><a:schemeClr val="accent3"/></a:solidFill></a:ln>"#,
+            r#"<a:rPr lang="en-IN" sz="2800" b="1"/>"#,
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &theme());
+        let st = sheet.floating_shapes[0].stroke.as_ref().expect("应有描边");
+        assert_eq!((st.color.r, st.color.g, st.color.b), (0x9B, 0xBB, 0x59), "描边应为主题 accent3");
+        assert!((st.width - 0.75).abs() < 0.01, "线宽应 0.75pt, 实际 {}", st.width);
+    }
+
+    #[test]
+    fn v327_ul_ln_scheme_lummod() {
+        // underlineColor 下框: bg2 + lumMod 25% -> 约 494429(深灰褐), 线宽 25400 EMU = 2pt
+        let xml = shape_xml(
+            r#"<a:solidFill><a:srgbClr val="FFFF00"/></a:solidFill>"#,
+            r#"<a:ln w="25400" cmpd="sng"><a:solidFill><a:schemeClr val="bg2"><a:lumMod val="25000"/></a:schemeClr></a:solidFill></a:ln>"#,
+            r#"<a:rPr lang="en-IN" sz="2800" b="1"/>"#,
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &theme());
+        let st = sheet.floating_shapes[0].stroke.as_ref().expect("应有描边");
+        let c = st.color;
+        assert!(near(c.r, 0x49, 4) && near(c.g, 0x44, 4) && near(c.b, 0x29, 4),
+            "描边应约 494429, 实际 ({}, {}, {})", c.r, c.g, c.b);
+        assert!((st.width - 2.0).abs() < 0.01, "线宽应 2pt, 实际 {}", st.width);
+    }
+
+    #[test]
+    fn v327_ul_run_color_scheme_lum_not_polluted_by_ufill() {
+        // underlineColor 上框文字: tx2 + lumMod 60% + lumOff 40% -> 约 548DD4(浅蓝);
+        // 紧随其后的 a:uFill 红色 FF0000 不得覆盖文字色
+        let xml = shape_xml(
+            r#"<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>"#,
+            r#"<a:ln w="9525"><a:solidFill><a:schemeClr val="accent3"/></a:solidFill></a:ln>"#,
+            r#"<a:rPr lang="en-IN" sz="2800" b="1" u="dbl" baseline="0"><a:solidFill><a:schemeClr val="tx2"><a:lumMod val="60000"/><a:lumOff val="40000"/></a:schemeClr></a:solidFill><a:uFill><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:uFill></a:rPr>"#,
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &theme());
+        let run = &sheet.floating_shapes[0].text_content[0].runs[0];
+        let c = run.color.expect("run 应有颜色");
+        assert!(near(c.r, 0x54, 4) && near(c.g, 0x8D, 4) && near(c.b, 0xD4, 4),
+            "文字色应约 548DD4, 实际 ({}, {}, {})", c.r, c.g, c.b);
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_text_inset {
+    use super::*;
+
+    fn xml_with_body_pr(body_pr: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="3" name="TextBox 2"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="4238625" y="641985"/><a:ext cx="1476375" cy="558165"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody>{body_pr}<a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1100"/><a:t>x</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+        )
+    }
+
+    fn inset_of(body_pr: &str) -> [f32; 4] {
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml_with_body_pr(body_pr), &mut sheet, &HashMap::new());
+        sheet.floating_shapes[0].text_inset
+    }
+
+    fn close(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01)
+    }
+
+    #[test]
+    fn v327_inset_default_when_absent() {
+        let i = inset_of(r#"<a:bodyPr wrap="square" anchor="t"/>"#);
+        assert!(close(i, [7.2, 3.6, 7.2, 3.6]), "缺省内边距应为 7.2/3.6/7.2/3.6, 实际 {:?}", i);
+    }
+
+    #[test]
+    fn v327_inset_explicit_zero() {
+        let i = inset_of(r#"<a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"/>"#);
+        assert!(close(i, [0.0, 0.0, 0.0, 0.0]), "显式 0 应读到 0, 实际 {:?}", i);
+    }
+
+    #[test]
+    fn v327_inset_explicit_values_and_partial() {
+        // 182880 EMU = 14.4pt;91440 = 7.2pt;只写 lIns/tIns,rIns/bIns 用缺省
+        let i = inset_of(r#"<a:bodyPr lIns="182880" tIns="91440"/>"#);
+        assert!(close(i, [14.4, 7.2, 7.2, 3.6]), "实际 {:?}", i);
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_text_vert {
+    use super::*;
+
+    fn vert_of(body_pr: &str) -> u8 {
+        let xml = format!(
+            r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="T"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="438343" y="244281"/><a:ext cx="1647825" cy="1457713"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr><xdr:txBody>{body_pr}<a:lstStyle/><a:p><a:r><a:rPr sz="1200"/><a:t>x</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &HashMap::new());
+        sheet.floating_shapes[0].text_vert
+    }
+
+    #[test]
+    fn v327_vert270_parsed() {
+        assert_eq!(vert_of(r#"<a:bodyPr vert="vert270" wrap="square" anchor="ctr" upright="1"/>"#), 2);
+    }
+
+    #[test]
+    fn v327_vert_cw90_parsed() {
+        assert_eq!(vert_of(r#"<a:bodyPr vert="vert"/>"#), 1);
+    }
+
+    #[test]
+    fn v327_vert_horz_and_absent_are_zero() {
+        assert_eq!(vert_of(r#"<a:bodyPr vert="horz"/>"#), 0);
+        assert_eq!(vert_of(r#"<a:bodyPr/>"#), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests_v327_shape_hidden {
+    use super::*;
+
+    fn sp(name: &str, hidden: bool) -> String {
+        let h = if hidden { r#" hidden="1""# } else { "" };
+        format!(r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="{name}"{h}/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="152400" y="91440"/><a:ext cx="2354580" cy="1493520"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>"#)
+    }
+    fn grp(group_hidden: bool, inner: &str) -> String {
+        let h = if group_hidden { r#" hidden="1""# } else { "" };
+        format!(r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="6" name="g"{h}/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="152400" y="91440"/><a:ext cx="2827020" cy="579120"/><a:chOff x="152400" y="91440"/><a:chExt cx="2354580" cy="1493520"/></a:xfrm></xdr:grpSpPr>{inner}</xdr:grpSp>"#)
+    }
+    fn anchored(inner: &str) -> String {
+        format!(r#"<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>{inner}<xdr:clientData/></xdr:twoCellAnchor>"#)
+    }
+    fn hidden_flags(body: &str) -> Vec<bool> {
+        let xml = format!(r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a">{body}</xdr:wsDr>"#);
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &HashMap::new());
+        sheet.floating_shapes.iter().map(|s| s.hidden).collect()
+    }
+
+    #[test]
+    fn v327_hidden_group_hides_all_children() {
+        // tdf110440: 组 hidden,三个子形状(其中一个自己也 hidden)全部隐藏
+        let inner = format!("{}{}{}", sp("myBlue", false), sp("mxRed", true), sp("myYellow", false));
+        assert_eq!(hidden_flags(&anchored(&grp(true, &inner))), vec![true, true, true]);
+    }
+
+    #[test]
+    fn v327_hidden_only_own_shape() {
+        let inner = format!("{}{}{}", sp("a", false), sp("b", true), sp("c", false));
+        assert_eq!(hidden_flags(&anchored(&grp(false, &inner))), vec![false, true, false]);
+    }
+
+    #[test]
+    fn v327_hidden_none() {
+        assert_eq!(hidden_flags(&anchored(&sp("a", false))), vec![false]);
+    }
+
+    #[test]
+    fn v327_hidden_group_does_not_leak_to_later_shape() {
+        let body = format!("{}{}", anchored(&grp(true, &sp("in", false))), anchored(&sp("after", false)));
+        assert_eq!(hidden_flags(&body), vec![true, false]);
+    }
+}
+
+#[cfg(test)]
+mod tests_v329_hidden_button {
+    use super::*;
+
+    // ROOT-125 (v329): Excel 写法 hiddenButton="1" 与 LibreOffice 的 showButton="0" 等价
+    #[test]
+    fn v329_hidden_button_attr_marks_hidden() {
+        let xml = r#"<autoFilter ref="A1:E9"><filterColumn colId="0" hiddenButton="1"/><filterColumn colId="1" hiddenButton="0"/><filterColumn colId="2" showButton="0"/><filterColumn colId="3" showButton="1"/><filterColumn colId="4" hiddenButton="true"/></autoFilter>"#;
+        let af = parse_autofilter_from_xml(xml).expect("parse");
+        let mut got: Vec<u32> = af.hidden_buttons.iter().cloned().collect();
+        got.sort();
+        assert_eq!(got, vec![0, 2, 4], "got {:?}", got);
+    }
+}
+
+#[cfg(test)]
+mod tests_v329_filters_blank {
+    use super::*;
+
+    // ROOT-129 (v329): <filters blank="1"/> 只筛选空白,也应标记该列已筛选
+    #[test]
+    fn v329_filters_blank_marks_filtered() {
+        let xml = r#"<autoFilter ref="A1:B36"><filterColumn colId="1"><filters blank="1"/></filterColumn></autoFilter>"#;
+        let af = parse_autofilter_from_xml(xml).expect("parse");
+        assert!(af.other_filtered_cols.contains(&1), "other={:?}", af.other_filtered_cols);
+        assert!(!af.col_filters.contains_key(&1), "空白不应进入值列表");
+    }
+
+    #[test]
+    fn v329_filters_blank_with_values_and_no_blank_not_misjudged() {
+        // 无 blank 且无值的空 <filters/> 不算已筛选;blank="0" 不算
+        let xml = r#"<autoFilter ref="A1:C9"><filterColumn colId="0"><filters/></filterColumn><filterColumn colId="1"><filters blank="0"/></filterColumn><filterColumn colId="2"><filters blank="1"><filter val="x"/></filters></filterColumn></autoFilter>"#;
+        let af = parse_autofilter_from_xml(xml).expect("parse");
+        assert!(!af.other_filtered_cols.contains(&0));
+        assert!(!af.other_filtered_cols.contains(&1));
+        assert!(af.other_filtered_cols.contains(&2));
+        assert_eq!(af.col_filters.get(&2), Some(&vec!["x".to_string()]));
+    }
+}
+
+#[cfg(test)]
+mod tests_v332_indexed_color {
+    use super::*;
+
+    // v332 ROOT-129(tdf158802): 字体 <color indexed="10"/> 未解析,退回黑色;
+    // Excel 标准调色板 indexed=10 是 FF0000。
+    #[test]
+    fn v332_font_indexed_color_resolves() {
+        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><sz val="12"/><color indexed="10"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellXfs count="2">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>
+  </cellXfs>
+</styleSheet>"##;
+        use std::io::{Cursor, Write};
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::FileOptions::<()>::default();
+            zip.start_file("xl/styles.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut zip = zip::ZipArchive::new(Cursor::new(&buf)).unwrap();
+        let (fmts, _) = read_styles(&mut zip, &HashMap::new()).unwrap();
+        let c = fmts[1].as_ref().and_then(|f| f.fg_color.clone());
+        assert_eq!(c.as_deref(), Some("#FF0000"), "indexed=10 应解析为红色");
+    }
+}
+
+#[cfg(test)]
+mod zip_backslash_tests {
+    use super::*;
+
+    fn parse_sample(name: &str) -> Result<Workbook, ParseError> {
+        let p = format!("{}/../test_samples/xlsx/{}", env!("CARGO_MANIFEST_DIR"), name);
+        let data = std::fs::read(&p).unwrap_or_else(|e| panic!("读不到样本 {p}: {e}"));
+        XlsxParser::parse(&data)
+    }
+
+    #[test]
+    fn zip_backslash_tdf131575() {
+        let wb = parse_sample("sc_data_xlsx__tdf131575.xlsx").expect("tdf131575 应能解析");
+        assert_eq!(wb.sheets.len(), 1, "应有 1 个工作表");
+        // 对应 LOK testTdf131575: GetString(1,0,0) == "ETAT DES SORTIES"
+        let txt = format!("{:?}", wb.sheets[0].cells.get(0, 1));
+        assert!(txt.contains("ETAT DES SORTIES"), "B1 实际: {txt}");
+    }
+
+    #[test]
+    fn zip_backslash_tdf76115() {
+        let wb = parse_sample("sc_data_xlsx__tdf76115.xlsx").expect("tdf76115 应能解析");
+        assert_eq!(wb.sheets.len(), 1, "应有 1 个工作表");
+        // 对应 LOK testTdf76115: GetString(0,0,0) == "Filial"
+        let txt = format!("{:?}", wb.sheets[0].cells.get(0, 0));
+        assert!(txt.contains("Filial"), "A1 实际: {txt}");
+    }
+}
+
+#[cfg(test)]
+mod pivot_source_offset_tests {
+    use super::*;
+
+    #[test]
+    fn pivot_source_not_at_a1_recomputes() {
+        let p = format!("{}/../test_samples/xlsx/sc_xlsx_pivot-table__two-data-fields.xlsx", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&p).expect("读样本");
+        let wb = XlsxParser::parse(&data).expect("应能解析");
+        // 源区域 Src!B2:C9 不从 A1 开始,重算应成功并挂上透视表元数据
+        assert!(wb.sheets.iter().any(|s| s.pivot.is_some()), "重算失败,未挂 PivotMeta");
+    }
+
+    #[test]
+    fn pivot_blank_item_present() {
+        let p = format!("{}/../test_samples/xlsx/sc_data_xlsx__pivottable_1s_difference.xlsx", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&p).expect("读样本");
+        let wb = XlsxParser::parse(&data).expect("应能解析");
+        let m = wb.sheets.iter().find_map(|s| s.pivot.as_ref()).expect("应挂上透视表元数据");
+        let n = m.row_tree.children.iter().filter(|c| !c.is_subtotal).count();
+        // 缓存第3条记录是空白项: 行字段应有 a、b、(空白) 共 3 项
+        assert_eq!(n, 3, "行字段非小计项个数应为3(a,b,空白),实际 {}", n);
+    }
+
+    #[test]
+    fn pivot_count_ignores_blank_record() {
+        let p = format!("{}/../test_samples/xlsx/sc_data_xlsx__pivot_dark1.xlsx", env!("CARGO_MANIFEST_DIR"));
+        let data = std::fs::read(&p).expect("读样本");
+        let wb = XlsxParser::parse(&data).expect("应能解析");
+        let sh = wb.sheets.iter().find(|s| s.pivot.is_some()).expect("应有透视表");
+        let mut found: Option<f64> = None;
+        for r in 0..12u32 {
+            if let roe_model::calc::CellValue::Text(t) = sh.cells.get(r, 4) {
+                if t == "总计" || t == "Grand Total" {
+                    for c in (5..10u32).rev() {
+                        if let roe_model::calc::CellValue::Number(n) = sh.cells.get(r, c) { found = Some(n); break; }
+                    }
+                }
+            }
+        }
+        assert_eq!(found, Some(2.0), "空白记录的 value 为缺失值,Count 总计应为2");
+    }
+}
+
+// ─── v374 切片器读侧:纯函数(尚未接线) ─────────────────────────────
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SlicerCacheRaw {
+    pub cache_name: String,
+    pub source_name: String,
+    pub pivot_name: String,
+    pub tab_id: u32,
+    /// (x = pivotCache sharedItems 下标, 是否选中)
+    pub items: Vec<(usize, bool)>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SlicerPartRaw {
+    pub name: String,
+    pub cache: String,
+    pub caption: Option<String>,
+    pub style: Option<String>,
+}
+
+#[allow(dead_code)]
+fn slicer_attr(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == key {
+            return Some(a.unescape_value().unwrap_or_default().to_string());
+        }
+    }
+    None
+}
+
+/// xl/slicerCaches/slicerCacheN.xml
+#[allow(dead_code)]
+fn parse_slicer_cache_xml(xml: &str) -> Option<SlicerCacheRaw> {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_str(xml);
+    let mut out = SlicerCacheRaw::default();
+    let mut got_root = false;
+    let mut got_pt = false;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"slicerCacheDefinition" => {
+                        got_root = true;
+                        out.cache_name = slicer_attr(e, b"name").unwrap_or_default();
+                        out.source_name = slicer_attr(e, b"sourceName").unwrap_or_default();
+                    }
+                    b"pivotTable" if !got_pt => {
+                        got_pt = true;
+                        out.pivot_name = slicer_attr(e, b"name").unwrap_or_default();
+                        out.tab_id = slicer_attr(e, b"tabId").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    }
+                    b"i" => {
+                        if let Some(x) = slicer_attr(e, b"x").and_then(|v| v.parse::<usize>().ok()) {
+                            let s = slicer_attr(e, b"s").map_or(false, |v| v == "1" || v == "true");
+                            out.items.push((x, s));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    if got_root { Some(out) } else { None }
+}
+
+/// xl/slicers/slicerN.xml:列出该 sheet 的全部切片器
+#[allow(dead_code)]
+fn parse_slicers_part_xml(xml: &str) -> Vec<SlicerPartRaw> {
+    use quick_xml::events::Event;
+    let mut r = quick_xml::Reader::from_str(xml);
+    let mut out = Vec::new();
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let ln = e.local_name();
+                if ln.as_ref() == b"slicer" {
+                    let name = slicer_attr(e, b"name").unwrap_or_default();
+                    if name.is_empty() { continue; }
+                    out.push(SlicerPartRaw {
+                        name,
+                        cache: slicer_attr(e, b"cache").unwrap_or_default(),
+                        caption: slicer_attr(e, b"caption"),
+                        style: slicer_attr(e, b"style"),
+                    });
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// drawing 里每个切片器的 (name, (x_pt, y_pt, w_pt, h_pt))。
+/// 必须在 strip_slicer_alternate_content 之前调用。
+/// 支持 absoluteAnchor(pos/ext)、twoCellAnchor(from/to,走 anchor_to_pt)、oneCellAnchor(from+ext)。
+#[allow(dead_code)]
+fn extract_slicer_anchors(xml: &str, sheet: &Sheet) -> Vec<(String, (f32, f32, f32, f32))> {
+    use quick_xml::events::Event;
+    let mut out = Vec::new();
+    let mut r = quick_xml::Reader::from_str(xml);
+    r.config_mut().trim_text(true);
+    let mut kind = 0u8; // 1=absolute 2=twoCell 3=oneCell
+    let mut pos: Option<(f32, f32)> = None;
+    let mut ext: Option<(f32, f32)> = None;
+    let mut field = 0u8; // 1=col 2=colOff 3=row 4=rowOff
+    let mut cur = (0u32, 0i64, 0u32, 0i64);
+    let mut from: Option<(u32, i64, u32, i64)> = None;
+    let mut to: Option<(u32, i64, u32, i64)> = None;
+    let mut name: Option<String> = None;
+    loop {
+        match r.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"absoluteAnchor" | b"twoCellAnchor" | b"oneCellAnchor" => {
+                        kind = match ln.as_ref() { b"absoluteAnchor" => 1, b"twoCellAnchor" => 2, _ => 3 };
+                        pos = None; ext = None; from = None; to = None; name = None;
+                    }
+                    b"from" | b"to" => { cur = (0, 0, 0, 0); }
+                    b"col" => field = 1,
+                    b"colOff" => field = 2,
+                    b"row" => field = 3,
+                    b"rowOff" => field = 4,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"pos" if kind == 1 => {
+                        let x = slicer_attr(e, b"x").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        let y = slicer_attr(e, b"y").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        pos = Some(((x / 12700.0) as f32, (y / 12700.0) as f32));
+                    }
+                    // 锚点自身的 xdr:ext 是该锚点内第一个 ext;Fallback 里的 a:ext 之后才出现,忽略
+                    b"ext" if (kind == 1 || kind == 3) && ext.is_none() => {
+                        let cx = slicer_attr(e, b"cx").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        let cy = slicer_attr(e, b"cy").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+                        ext = Some(((cx / 12700.0) as f32, (cy / 12700.0) as f32));
+                    }
+                    b"slicer" => {
+                        if name.is_none() { name = slicer_attr(e, b"name"); }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) if field != 0 => {
+                let txt = e.unescape().unwrap_or_default();
+                let v: i64 = txt.trim().parse().unwrap_or(0);
+                match field {
+                    1 => cur.0 = v.max(0) as u32,
+                    2 => cur.1 = v,
+                    3 => cur.2 = v.max(0) as u32,
+                    4 => cur.3 = v,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let ln = e.local_name();
+                match ln.as_ref() {
+                    b"col" | b"colOff" | b"row" | b"rowOff" => field = 0,
+                    b"from" => from = Some(cur),
+                    b"to" => to = Some(cur),
+                    b"absoluteAnchor" | b"twoCellAnchor" | b"oneCellAnchor" => {
+                        if let Some(n) = name.take() {
+                            let rect = match kind {
+                                1 => match (pos, ext) {
+                                    (Some((x, y)), Some((w, h))) => Some((x, y, w, h)),
+                                    _ => None,
+                                },
+                                2 => match (from, to) {
+                                    (Some(f), Some(t)) => {
+                                        let (fx, fy) = anchor_to_pt(sheet, f);
+                                        let (tx, ty) = anchor_to_pt(sheet, t);
+                                        Some((fx, fy, (tx - fx).max(0.0), (ty - fy).max(0.0)))
+                                    }
+                                    _ => None,
+                                },
+                                3 => match (from, ext) {
+                                    (Some(f), Some((w, h))) => {
+                                        let (fx, fy) = anchor_to_pt(sheet, f);
+                                        Some((fx, fy, w, h))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(rc) = rect { out.push((n, rc)); }
+                        }
+                        kind = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod slicer_read_tests {
+    use super::*;
+
+    #[test]
+    fn cache_parses_items_and_selection() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="Slicer_Region" sourceName="Region"><pivotTables><pivotTable tabId="2" name="PivotTable1"/></pivotTables><data><tabular pivotCacheId="1"><items count="2"><i x="0" s="1"/><i x="1"/></items></tabular></data></slicerCacheDefinition>"#;
+        let c = parse_slicer_cache_xml(xml).expect("cache");
+        assert_eq!(c.cache_name, "Slicer_Region");
+        assert_eq!(c.source_name, "Region");
+        assert_eq!(c.pivot_name, "PivotTable1");
+        assert_eq!(c.tab_id, 2);
+        assert_eq!(c.items, vec![(0, true), (1, false)]);
+        assert!(parse_slicer_cache_xml("<foo/>").is_none());
+    }
+
+    #[test]
+    fn cache_wps_sample_keeps_x_order() {
+        let xml = r#"<slicerCacheDefinition xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" name="Slicer_Category" sourceName="Category"><pivotTables><pivotTable tabId="2" name="PivotTable1"/></pivotTables><data><tabular pivotCacheId="1"><items count="3"><i x="1" s="1"/><i x="2" s="1"/><i x="0" s="1"/></items></tabular></data><extLst/></slicerCacheDefinition>"#;
+        let c = parse_slicer_cache_xml(xml).unwrap();
+        assert_eq!(c.items, vec![(1, true), (2, true), (0, true)]);
+    }
+
+    #[test]
+    fn slicers_part_parses_caption_style() {
+        let xml = r#"<slicers xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><slicer name="Category" cache="Slicer_Category" caption="Category" style="SlicerStyleLight5" rowHeight="193675"/><slicer name="Region" cache="Slicer_Region" caption="区域" rowHeight="193675"/></slicers>"#;
+        let v = parse_slicers_part_xml(xml);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].cache, "Slicer_Category");
+        assert_eq!(v[0].style.as_deref(), Some("SlicerStyleLight5"));
+        assert_eq!(v[1].caption.as_deref(), Some("区域"));
+        assert_eq!(v[1].style, None);
+    }
+
+    #[test]
+    fn anchors_absolute_from_our_writer() {
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:absoluteAnchor><xdr:pos x="254000" y="254000"/><xdr:ext cx="1778000" cy="2540000"/><mc:AlternateContent xmlns:mc="m"><mc:Choice Requires="a14"><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="Region"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="s" name="Region"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice><mc:Fallback><xdr:sp><xdr:spPr><a:xfrm><a:off x="254000" y="254000"/><a:ext cx="1778000" cy="2540000"/></a:xfrm></xdr:spPr></xdr:sp></mc:Fallback></mc:AlternateContent><xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>"#;
+        let v = extract_slicer_anchors(xml, &Sheet::default());
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "Region");
+        let (x, y, w, h) = v[0].1;
+        assert!((x - 20.0).abs() < 0.01 && (y - 20.0).abs() < 0.01 && (w - 140.0).abs() < 0.01 && (h - 200.0).abs() < 0.01, "{:?}", v[0].1);
+    }
+
+    #[test]
+    fn anchors_two_cell_from_wps_and_skip_non_slicer() {
+        let xml = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="a"><xdr:twoCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>7</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>32</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/></xdr:nvGraphicFramePr></xdr:graphicFrame></xdr:twoCellAnchor><xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>8</xdr:col><xdr:colOff>369570</xdr:colOff><xdr:row>16</xdr:row><xdr:rowOff>129540</xdr:rowOff></xdr:from><xdr:to><xdr:col>10</xdr:col><xdr:colOff>657860</xdr:colOff><xdr:row>31</xdr:row><xdr:rowOff>8890</xdr:rowOff></xdr:to><mc:AlternateContent xmlns:mc="m"><mc:Choice Requires="a14"><xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="s" name="Category"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice></mc:AlternateContent><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#;
+        let sh = Sheet::default();
+        let v = extract_slicer_anchors(xml, &sh);
+        assert_eq!(v.len(), 1, "图表锚点不应被当成切片器: {:?}", v);
+        assert_eq!(v[0].0, "Category");
+        let (x, y, w, h) = v[0].1;
+        let (ex, ey) = anchor_to_pt(&sh, (8, 369570, 16, 129540));
+        assert!((x - ex).abs() < 0.01 && (y - ey).abs() < 0.01);
+        assert!(w > 0.0 && h > 0.0, "{:?}", v[0].1);
+    }
+}
+
+/// v374: 由锚点 + slicers 部件 + slicerCache 重建 SlicerDef;字段不属于该透视表的丢弃,缺锚点的丢弃
+fn build_slicer_defs(
+    anchors: &[(String, (f32, f32, f32, f32))],
+    parts: &[SlicerPartRaw],
+    caches: &[SlicerCacheRaw],
+    m: &roe_model::calc::PivotMeta,
+) -> Vec<roe_model::calc::SlicerDef> {
+    let mut out = Vec::new();
+    let mut next_id: u64 = 1;
+    for p in parts {
+        let Some(c) = caches.iter().find(|c| c.cache_name == p.cache) else { continue };
+        let Some((_, (x, y, w, h))) = anchors.iter().find(|(n, _)| n == &p.name) else { continue };
+        let known = m.row_field_names.iter().chain(m.col_field_names.iter()).any(|n| n == &c.source_name)
+            || m.filter_fields.iter().any(|f| f.name == c.source_name);
+        if !known { continue; }
+        out.push(roe_model::calc::SlicerDef {
+            id: next_id,
+            field: c.source_name.clone(),
+            caption: p.caption.clone().filter(|cap| cap != &c.source_name),
+            x: *x, y: *y, w: *w, h: *h,
+            style: p.style.clone(),
+        });
+        next_id += 1;
+    }
+    out
+}
+
+/// v349: rPr 里 <b/> <i/> <u/> 的开关:无 val=开;val=0/false/none=关
+fn rpr_flag_on(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == b"val" {
+            let v = String::from_utf8_lossy(&a.value).to_ascii_lowercase();
+            return !(v == "0" || v == "false" || v == "none");
+        }
+    }
+    true
 }

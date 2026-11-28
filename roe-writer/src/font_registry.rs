@@ -1,7 +1,6 @@
 //! FontRegistry：封装 cosmic-text FontSystem，支持桌面/WASM 两种加载方式
 
 use std::collections::HashMap;
-use cosmic_text::FontSystem;
 
 /// 行高与字号的度量组合。原为 cosmic_text::Metrics 的本地替代——
 /// 该类型在 cosmic-text 里本来就只有 font_size/line_height 两个字段，
@@ -113,7 +112,6 @@ impl LruShapeCache {
 }
 
 pub struct FontRegistry {
-    pub font_system: FontSystem,
     pub font_context: parley::FontContext,
     pub(crate) layout_context: parley::LayoutContext<crate::tile::RunBrush>,
     pub default_font_size: f32,
@@ -128,7 +126,6 @@ impl FontRegistry {
     /// 桌面端：加载系统字体
     pub fn new_with_system_fonts() -> Self {
         let mut registry = Self {
-            font_system: FontSystem::new(),
             font_context: parley::FontContext::new(),
             layout_context: parley::LayoutContext::new(),
             default_font_size: 12.0,
@@ -144,7 +141,6 @@ impl FontRegistry {
     /// WASM 端：空 FontSystem，之后通过 register_font_blob 注入
     pub fn new_empty() -> Self {
         Self {
-            font_system: FontSystem::new(),
             font_context: parley::FontContext::new(),
             layout_context: parley::LayoutContext::new(),
             default_font_size: 12.0,
@@ -155,7 +151,7 @@ impl FontRegistry {
 
     /// WASM 字体注入接口
     pub fn register_font_blob(&mut self, data: Vec<u8>) {
-        self.font_system.db_mut().load_font_data(data);
+        let _ = data;
     }
 
     /// DOCX-8公式渲染: 加载19个KaTeX字体（vendor自RaTeX/fonts，OFL-1.1协议，
@@ -194,7 +190,6 @@ impl FontRegistry {
             include_bytes!("../assets/katex_fonts/KaTeX_Typewriter-Regular.ttf"),
         ];
         for font_bytes in KATEX_FONTS {
-            self.font_system.db_mut().load_font_data(font_bytes.to_vec());
             // Parley 迁移（tile_formula.rs 前置调研）：cosmic-text 的 db_mut()
             // 和 Parley 的 font_context.collection 是两套独立字体注册表，
             // 必须分别加载同一份字体数据。register_fonts 从字体文件内部
@@ -212,13 +207,11 @@ impl FontRegistry {
     /// 覆盖 • ● ○ ■ ▪ ◼ – ✓，宽度和视觉大小统一，不依赖系统字体。
     pub fn load_roe_symbols(&mut self) {
         const ROE_SYMBOLS: &[u8] = include_bytes!("../assets/roe_symbols/ROESymbols.ttf");
-        self.font_system.db_mut().load_font_data(ROE_SYMBOLS.to_vec());
         let blob = parley::fontique::Blob::new(std::sync::Arc::new(ROE_SYMBOLS.to_vec()));
         self.font_context.collection.register_fonts(blob, None);
         // OpenSymbol（LibreOffice 的项目符号字体，临时采用；许可证待确认，
         // 见 roe-writer/assets/roe_symbols/README.md）。族名 "OpenSymbol"。
         const OPEN_SYMBOL: &[u8] = include_bytes!("../assets/roe_symbols/opens___.ttf");
-        self.font_system.db_mut().load_font_data(OPEN_SYMBOL.to_vec());
         let blob2 = parley::fontique::Blob::new(std::sync::Arc::new(OPEN_SYMBOL.to_vec()));
         self.font_context.collection.register_fonts(blob2, None);
     }

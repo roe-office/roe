@@ -7,6 +7,7 @@ edition = "2021"
 serde     = { workspace = true }
 roe-core  = { path = "../roe-core" }
 roe-model = { path = "../roe-model" }
+ratex-types = { workspace = true }
 parley      = { workspace = true }
 skrifa      = { workspace = true }
 swash       = { workspace = true }

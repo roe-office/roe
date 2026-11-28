@@ -17,9 +17,53 @@ fn col(i: usize) -> char {
 /// Sheet1:写 <c:f>Sheet1!...(历史行为,pptx/docx 沿用);
 /// Literal:写 strLit/numLit 字面量,不带 <c:f>(xlsx 用,避免引用到错误的 sheet)。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Refs {
+enum Refs<'a> {
     Sheet1,
     Literal,
+    /// xlsx:绑定到真实单元格区域,写 <c:f>
+    Bound(&'a Bind),
+}
+
+/// 绑定上下文:sheet 名 + 0-based 区域 + 首行表头/首列分类。
+#[derive(PartialEq, Eq)]
+struct Bind {
+    sheet: String,
+    r1: u32,
+    c1: u32,
+    r2: u32,
+    c2: u32,
+    header_row: bool,
+    cat_col: bool,
+}
+
+fn col_name(c: u32) -> String {
+    let mut n = c + 1;
+    let mut v: Vec<char> = Vec::new();
+    while n > 0 {
+        n -= 1;
+        v.push((b'A' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    v.iter().rev().collect()
+}
+
+impl Bind {
+    fn q(&self) -> String {
+        esc(&format!("'{}'", self.sheet.replace('\'', "''")))
+    }
+    fn first_data_col(&self) -> u32 { self.c1 + self.cat_col as u32 }
+    fn data_r1(&self) -> u32 { self.r1 + self.header_row as u32 }
+    fn ser_name_f(&self, i: usize) -> String {
+        format!("{}!${}${}", self.q(), col_name(self.first_data_col() + i as u32), self.r1 + 1)
+    }
+    fn cat_f(&self) -> String {
+        let c = col_name(self.c1);
+        format!("{}!${c}${}:${c}${}", self.q(), self.data_r1() + 1, self.r2 + 1)
+    }
+    fn val_f(&self, i: usize) -> String {
+        let c = col_name(self.first_data_col() + i as u32);
+        format!("{}!${c}${}:${c}${}", self.q(), self.data_r1() + 1, self.r2 + 1)
+    }
 }
 
 pub fn content_type_overrides(n: usize) -> String {
@@ -56,7 +100,16 @@ fn labels(m: &ChartModel) -> Vec<String> {
 }
 
 fn tx_xml(i: usize, s: &ChartSeries, r: Refs) -> String {
-    if r == Refs::Literal {
+    if let Refs::Bound(b) = r {
+        if b.header_row {
+            return format!(
+                "<c:tx><c:strRef><c:f>{f}</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{n}</c:v></c:pt></c:strCache></c:strRef></c:tx>",
+                f = b.ser_name_f(i),
+                n = esc(&s.name)
+            );
+        }
+    }
+    if r != Refs::Sheet1 {
         return format!("<c:tx><c:v>{}</c:v></c:tx>", esc(&s.name));
     }
     format!(
@@ -72,7 +125,15 @@ fn cat_xml(labs: &[String], r: Refs) -> String {
     for (i, l) in labs.iter().enumerate() {
         pts.push_str(&format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(l)));
     }
-    if r == Refs::Literal {
+    if let Refs::Bound(b) = r {
+        if b.cat_col {
+            return format!(
+                "<c:cat><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val=\"{n}\"/>{pts}</c:strCache></c:strRef></c:cat>",
+                b.cat_f()
+            );
+        }
+    }
+    if r != Refs::Sheet1 {
         return format!("<c:cat><c:strLit><c:ptCount val=\"{n}\"/>{pts}</c:strLit></c:cat>");
     }
     format!(
@@ -99,6 +160,9 @@ fn num_xml(tag: &str, f: Option<&str>, vals: &[f64]) -> String {
 }
 
 fn val_f(i: usize, n: usize, r: Refs) -> Option<String> {
+    if let Refs::Bound(b) = r {
+        return Some(b.val_f(i));
+    }
     if r == Refs::Literal {
         return None;
     }
@@ -222,7 +286,7 @@ fn val_ax(id: &str, cross: &str, pos: &str, title: &str, grid: bool, pct: bool) 
 
 /// pptx/docx 使用:数据引用写 Sheet1!(只写缓存,无工作簿可引用,历史行为)。
 pub fn chart_to_xml(m: &ChartModel) -> String {
-    chart_to_xml_impl(m, Refs::Sheet1)
+    chart_to_xml_impl(m, Refs::Sheet1, None)
 }
 
 /// xlsx 使用:数据写成 strLit/numLit 字面量,不写 <c:f>。
@@ -233,10 +297,107 @@ pub fn chart_to_xml(m: &ChartModel) -> String {
 /// 2. WPS / OnlyOffice 对 numLit/strLit 与 <c:tx><c:v> 的兼容性尚未真机验证,
 ///    若显示异常再回头评估。
 pub fn chart_to_xml_literal(m: &ChartModel) -> String {
-    chart_to_xml_impl(m, Refs::Literal)
+    chart_to_xml_impl(m, Refs::Literal, None)
 }
 
-fn chart_to_xml_impl(m: &ChartModel, r: Refs) -> String {
+/// 由 source 推出绑定上下文;任何不整齐/不匹配的情况返回 None(退回字面量)。
+fn bind_for(m: &ChartModel, sheet_names: &[&str]) -> Option<Bind> {
+    let src = m.source.as_ref()?;
+    if !matches!(m.kind, ChartKind::Bar | ChartKind::HorizontalBar | ChartKind::Line
+        | ChartKind::Area | ChartKind::Radar | ChartKind::Pie | ChartKind::Doughnut) {
+        return None;
+    }
+    let name = sheet_names.get(src.sheet as usize)?;
+    if src.r2 < src.r1 || src.c2 < src.c1 { return None; }
+    let ncols = (src.c2 - src.c1 + 1) as usize;
+    let nrows = (src.r2 - src.r1 + 1) as usize;
+    let data_cols = ncols.checked_sub(src.cat_col as usize)?;
+    let data_rows = nrows.checked_sub(src.header_row as usize)?;
+    if data_cols == 0 || data_rows == 0 { return None; }
+    if m.series.len() != data_cols { return None; }
+    if m.series.iter().any(|s| s.data.len() != data_rows) { return None; }
+    if src.cat_col && m.x_labels.len() != data_rows { return None; }
+    Some(Bind {
+        sheet: name.to_string(),
+        r1: src.r1, c1: src.c1, r2: src.r2, c2: src.c2,
+        header_row: src.header_row, cat_col: src.cat_col,
+    })
+}
+
+/// xlsx 使用:有有效 source 时写真实 <c:f>(随单元格联动),否则同 chart_to_xml_literal。
+pub fn chart_to_xml_xlsx(m: &ChartModel, sheet_names: &[&str]) -> String {
+    chart_to_xml_xlsx_pivot(m, sheet_names, None)
+}
+
+/// xlsx 使用:同 chart_to_xml_xlsx;pivot_ref 为 Some("[文件名]工作表!透视表名")(WPS 要求方括号文件名且无整体引号,并写 c14:pivotOptions 以显示字段按钮) 时在 <c:chart> 前写 <c:pivotSource>,
+/// 让图保持与透视表的关联(调用方须保证该透视表确实写出)。
+pub fn chart_to_xml_xlsx_pivot(m: &ChartModel, sheet_names: &[&str], pivot_ref: Option<&str>) -> String {
+    match bind_for(m, sheet_names) {
+        Some(b) => chart_to_xml_impl(m, Refs::Bound(&b), pivot_ref),
+        None => chart_to_xml_impl(m, Refs::Literal, pivot_ref),
+    }
+}
+
+#[cfg(test)]
+mod bound_ref_tests {
+    use super::*;
+
+    fn model(src: serde_json::Value, nser: usize) -> ChartModel {
+        let sers: Vec<_> = (0..nser)
+            .map(|k| serde_json::json!({"name": format!("S{}", k + 1), "data": [1.0, 2.0]}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "kind": "Bar", "title": "T", "x_labels": ["a", "b"],
+            "series": sers, "show_legend": true, "source": src
+        })).unwrap()
+    }
+    fn src(header: bool, cat: bool, c2: u32, r2: u32) -> serde_json::Value {
+        serde_json::json!({"sheet": 1, "r1": 0, "c1": 0, "r2": r2, "c2": c2,
+            "header_row": header, "cat_col": cat})
+    }
+
+    #[test]
+    fn writes_real_refs_with_quoted_sheet() {
+        let m = model(src(true, true, 2, 2), 2);
+        let xml = chart_to_xml_xlsx(&m, &["x", "My's"]);
+        assert!(xml.contains("<c:f>'My''s'!$B$1</c:f>"), "{xml}");
+        assert!(xml.contains("<c:f>'My''s'!$A$2:$A$3</c:f>"), "{xml}");
+        assert!(xml.contains("<c:f>'My''s'!$C$2:$C$3</c:f>"), "{xml}");
+        assert!(!xml.contains("Sheet1!"), "{xml}");
+    }
+
+    #[test]
+    fn no_header_no_cat_keeps_literals_for_those_parts() {
+        // 区域 A1:B2,无表头无分类 -> 两个系列,各 2 行
+        let m = model(src(false, false, 1, 1), 2);
+        let xml = chart_to_xml_xlsx(&m, &["x", "d"]);
+        assert!(xml.contains("<c:f>'d'!$A$1:$A$2</c:f>"), "{xml}");
+        assert!(xml.contains("<c:f>'d'!$B$1:$B$2</c:f>"), "{xml}");
+        assert!(xml.contains("<c:strLit>"), "{xml}");
+        assert!(xml.contains("<c:tx><c:v>S1</c:v></c:tx>"), "{xml}");
+    }
+
+    #[test]
+    fn mismatch_falls_back_to_literal() {
+        // 区域有 2 个数据列,但模型只有 1 个系列
+        let m = model(src(true, true, 2, 2), 1);
+        assert!(!chart_to_xml_xlsx(&m, &["x", "y"]).contains("<c:f>"));
+        // sheet 下标越界
+        let m = model(src(true, true, 2, 2), 2);
+        assert!(!chart_to_xml_xlsx(&m, &["x"]).contains("<c:f>"));
+    }
+
+    #[test]
+    fn col_names() {
+        assert_eq!(col_name(0), "A");
+        assert_eq!(col_name(25), "Z");
+        assert_eq!(col_name(26), "AA");
+        assert_eq!(col_name(701), "ZZ");
+        assert_eq!(col_name(702), "AAA");
+    }
+}
+
+fn chart_to_xml_impl(m: &ChartModel, r: Refs, pivot_ref: Option<&str>) -> String {
     let labs = labels(m);
     let all: Vec<(usize, &ChartSeries)> = m.series.iter().enumerate().collect();
     let dl = if m.data_labels.show_val {
@@ -367,10 +528,19 @@ fn chart_to_xml_impl(m: &ChartModel, r: Refs) -> String {
         hex(&m.border_color)
     );
 
+    let pivot_ext = match pivot_ref {
+        Some(p) if !p.is_empty() => "<c:extLst><c:ext uri=\"{781A3756-C4B2-4CAC-9D66-4F8BD8637D16}\" xmlns:c14=\"http://schemas.microsoft.com/office/drawing/2007/8/2/chart\"><c14:pivotOptions><c14:dropZoneFilter val=\"1\"/><c14:dropZoneCategories val=\"1\"/><c14:dropZoneData val=\"1\"/><c14:dropZoneSeries val=\"1\"/><c14:dropZonesVisible val=\"1\"/></c14:pivotOptions></c:ext></c:extLst>",
+        _ => "",
+    };
+    let pivot_src = match pivot_ref {
+        Some(p) if !p.is_empty() => format!("<c:pivotSource><c:name>{}</c:name><c:fmtId val=\"0\"/></c:pivotSource>", esc(p)),
+        _ => String::new(),
+    };
+
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-<c:roundedCorners val=\"0\"/><c:chart>{title}<c:plotArea>{plot}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{border}</c:chartSpace>"
+<c:roundedCorners val=\"0\"/>{pivot_src}<c:chart>{title}<c:plotArea>{plot}</c:plotArea>{legend}<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>{border}{pivot_ext}</c:chartSpace>"
     )
 }
 
@@ -407,5 +577,36 @@ mod legend_pos_tests {
                 .expect("parse back");
             assert_eq!(back.legend_pos, Some(want), "{p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pivot_source_write_tests {
+    use super::*;
+
+    fn model() -> ChartModel {
+        serde_json::from_value(serde_json::json!({
+            "kind": "Bar", "title": "T", "x_labels": ["a", "b"],
+            "series": [{"name": "S1", "data": [1.0, 2.0]}], "show_legend": true
+        })).unwrap()
+    }
+
+    #[test]
+    fn pivot_source_written_before_chart() {
+        let xml = chart_to_xml_xlsx_pivot(&model(), &["Sheet1"], Some("[roe.xlsx]Sheet1!PivotTable1"));
+        let p = xml.find("<c:pivotSource>").expect("应含 pivotSource");
+        assert!(xml.contains("<c:name>[roe.xlsx]Sheet1!PivotTable1</c:name><c:fmtId val=\"0\"/>"), "{xml}");
+        assert!(p < xml.find("<c:chart>").unwrap());
+        assert!(p > xml.find("<c:roundedCorners").unwrap());
+        let e = xml.find("<c14:pivotOptions>").expect("应含 c14:pivotOptions");
+        assert!(e > xml.find("</c:chart>").unwrap() && e < xml.find("</c:chartSpace>").unwrap());
+        assert!(!xml.contains("<c:name>'"));
+    }
+
+    #[test]
+    fn no_pivot_ref_means_no_pivot_source() {
+        assert!(!chart_to_xml_xlsx_pivot(&model(), &["Sheet1"], None).contains("pivotSource"));
+        assert!(!chart_to_xml_xlsx_pivot(&model(), &["Sheet1"], None).contains("pivotOptions"));
+        assert!(!chart_to_xml_xlsx(&model(), &["Sheet1"]).contains("pivotSource"));
     }
 }

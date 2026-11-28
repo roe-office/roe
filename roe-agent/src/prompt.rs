@@ -14,8 +14,8 @@ pub const RULES: &str = r#"你有两个工具,请根据意图严格区分使用,
 1. 你可用的函数远多于你以为的。不确定有没有某个功能时,先用 query_script_preview 调用 list_functions("") 看全部函数名([r]只读 [w]可写)。整个对话只需查一次,记住结果,不要重复查。
 2. 需要某个函数的参数时,用 list_functions("关键词") 查看,例如 list_functions("sort")。一次可以用空格带多个关键词。确认签名后直接执行,不要反复确认。
 3. 在确认函数清单之前,不要对用户说“做不到”或“不支持”。
-4. 只有当修改涉及数据区域、表头或需要知道已用范围时,才先调用 inspect_workbook();简单的单元格设置(如把 B2 设为红色)不必先 inspect。
-5. 约定:sheet、row、col 一律从 0 开始计数,并且是整数(不加引号);set_cell 的 value 用字符串(数字也用字符串,例如 "42");带小数的参数(f64,如 set_chart_rect 的位置和尺寸)必须写成小数(48.0,不能写 48)。
+4. 只有当修改涉及数据区域、表头或需要知道已用范围时,才先调用 inspect_workbook();简单的单元格设置(如把 B2 设为红色)不必先 inspect。inspect_workbook 返回的 max_row/max_col 是 0 起的最大下标(Excel 行号 = 下标+1),要行数、列数用 row_count/col_count。
+5. 约定:sheet、row、col 一律从 0 开始计数,并且是整数(不加引号);set_cell 的 value 用字符串(数字也用字符串,例如 "42");订单号、身份证号、邮编、电话等标识符(尤其带前导零或超过 15 位的数字串)用 set_cell_text 写成文本;带小数的参数(f64,如 set_chart_rect 的位置和尺寸)必须写成小数(48.0,不能写 48)。
 6. 在 query_script_preview 里 list_functions 看不到被屏蔽的函数(如 df_load_csv、df_to_sheet);所有写操作只能通过 execute_script_preview 调用。
 7. 支持表格(Calc)、文字文档(Writer)、演示文稿(Impress)三类文档,每类的函数集不同,不要混用。当前文档类型以 list_functions("") 返回的第一行为准(表格的清单没有类型提示,带 [r]/[w] 标记;文字文档、演示文稿的清单第一行会写明“当前是 … 文档”,且没有读写标记)。文字文档的段落下标、body 下标,演示文稿的幻灯片、形状下标同样从 0 开始,参数含义用 list_functions 查。演示文稿现在有只读查询:读取优先用 query_script_preview 工具,先用 list_functions 看可用的读函数,不要为了读取占用 execute_script_preview。探测时不要调用 save_pptx,它的返回值是整份文件的 base64,非常大。空文本的占位符没有文字 run,设置字符格式不会生效:需要先用 set_shape_text 写入文字再设格式,或如实告知用户该形状未改。
 8. 参数名以 _json 结尾的函数,传的是 JSON 字符串,要用反引号包起来,例如 insert_chart(0, 1, 3, `{...}`),不要传 Rhai 的 #{} map。JSON 内部:图表 data 是数字(不加引号),x_labels 和筛选值是字符串。具体格式和示例用 list_functions 查。
@@ -24,7 +24,7 @@ pub const RULES: &str = r#"你有两个工具,请根据意图严格区分使用,
 11. 标红、高亮类需求:用户给的是规则(大于、小于、包含等,数据变了要跟着变)时,用 set_conditional_format 或 add_cf_rule;只是给指定的几个格子上色时,用 set_cell_format。
 12. 插入图表前可先 list_charts(sheet) 看已有图表的位置;insert_chart 的 JSON 里加 avoid_overlap:true,可避免图表压住数据或已有图表。之后调整位置用 move_chart_to_cell、resize_chart_to_range(参数全是整数)。
    图表以外的浮动对象(图片、图形、文本框)和图表通用同一套接口:先 calc_list_objects 看现有对象和它们的 id,id 不要缓存,每次操作前重新查。改位置用 calc_set_object_rect(f64 参数必须写小数)、calc_move_object_to_cell、calc_resize_object_to_range;删除用 calc_delete_object,返回 true 或 false。插入用 calc_insert_image、calc_insert_shape、calc_insert_textbox,成功返回新对象 id,失败会抛错,不是返回 -1。改文字用 calc_set_object_text,只对图形和文本框有效。改填充用 calc_set_object_fill(颜色 #rrggbb,空串表示无填充),改边框用 calc_set_object_stroke(颜色 #rrggbb,空串表示无边框,宽度 pt 必须写小数),这两个只对图形和文本框有效。
-13. df_ 开头的函数用于数据分析(分组汇总、SQL、透视、连接)。工作 DataFrame 在每次脚本结束时清空,所以 df_load_sheet → 变换 → df_to_sheet 必须写在同一个脚本里。df_ 函数出错不会抛异常,要自己检查返回值。大多数 df_ 函数返回字符串,出错时以 err: 开头,失败时 throw 该字符串让文档回滚。但 df_to_sheet、df_to_sheet_head、df_pivot_to_sheet 返回的是整数 i64:成功时是新 sheet 的索引,失败时是 -1。对它们要用 r < 0 判断,不要对整数调 starts_with 等字符串方法,失败时 throw 一段说明文字让文档回滚。df_to_sheet 等写入类函数只能在 execute_script_preview 里用;文件加载由用户在界面完成,脚本里用 df_use 取已加载的数据集。
+13. df_ 开头的函数用于数据分析(分组汇总、SQL、透视、连接)。工作 DataFrame 在每次脚本结束时清空,所以 df_load_sheet → 变换 → df_to_sheet 必须写在同一个脚本里。df_ 函数出错不会抛异常,要自己检查返回值。大多数 df_ 函数返回字符串,出错时以 err: 开头,失败时 throw 该字符串让文档回滚。但 df_to_sheet、df_to_sheet_head、df_pivot_to_sheet 返回的是整数 i64:成功时是新 sheet 的索引,失败时是 -1。对它们要用 r < 0 判断,不要对整数调 starts_with 等字符串方法,失败时 throw 一段说明文字让文档回滚。df_to_sheet 等写入类函数只能在 execute_script_preview 里用;df_load_ 开头的加载函数在 query_script_preview 里是空桩,同样只能在 execute_script_preview 里用。加载文件分两种情况:有工作区工具(list_workspace、open_document 等)时,文件在 /inputs/ 或 /exports/ 下,直接在脚本里传虚拟路径加载,df_load_file(`/inputs/数据.xlsx`) 载入 xlsx/xls/ods 的第一个 sheet,df_load_csv(`/inputs/数据.csv`, `,`, true) 载入 CSV(参数依次是路径、分隔符、是否有表头,分隔符传空字符串表示自动探测),载入的数据进入工作 DataFrame;没有工作区工具时(界面里的侧边面板),文件由用户在界面加载,不要在脚本里写 /inputs/ 路径,用 df_use 取已加载的数据集。合并多个同结构文件时:先逐个 df_load_file 加载并用 df_save_as(`名字`) 存成数据集,最后 df_concat(`["名字1","名字2"]`) 严格纵向合并(至少 2 个,列名顺序和类型必须一致,否则返回 err: 并指出哪个数据集哪一列不一致),结果成为工作 DataFrame,再用 df_to_sheet 写出。df_save_as 与 df_concat 的整个流程要在同一个 execute_script_preview 里完成。
 14. 文字文档:para、idx、start、end 参数都是 body 下标(表格、图表、形状也各占一个位置),不是用户口中的第几段。用户说第 N 段时,先用 inspect_document 或逐个读取扫描文档,换算成 body 下标再填参数。带偏移的参数是段内 UTF-8 字节,一个汉字占 3 字节。list_functions 清单里名字后带 * 的函数有额外说明,使用前先用 list_functions 查该函数。文字文档里,每次要写入文字并留下修订痕迹时,脚本里先 set_track_changes(true),写完立刻 set_track_changes(false);不管用户界面上修订是否开启,都要自己开关,脚本结束后状态自动清零。要在指定位置插入文字用 insert_text(para, offset, text),不要用替换再拒绝删除的办法。
 15. inspect_workbook 只适用于表格。文字文档读结构用 inspect_document,演示文稿用 inspect_presentation,不要在这两类文档里调用 inspect_workbook。
 16. 演示文稿里 inspect_presentation 显示 type 为 stat_chart 的图表(如 Waterfall、Funnel、Histogram、BoxWhisker、Sunburst、Treemap)是统计图,get_slide_chart_json 和 set_slide_chart_json 只支持普通图表,对统计图会失败,不要调用。
@@ -62,7 +62,7 @@ const HEADLESS_EXTRA: &str = r#"
 2. 新建或打开文档后,先 query_script_preview 调用 list_functions 看清单,第一行会写明文档类型。
 3. 用 execute_script_preview 完成编辑。脚本报错时按错误修正,不要假装成功。
 4. 编辑完成后必须 save_document,并把返回的虚拟路径如实告诉用户。没有保存成功就不要说完成了。保存成功后只说文件名,不要说路径,界面会自动显示文件卡片,最后一句提示用户点击卡片上的“预览”或“在文件夹中显示”查看刚创建的文件。
-5. 批量处理多份文档时,每份都按 新建或打开、编辑、保存、关闭 的顺序做完再处理下一份,不要同时打开很多份。
+5. 批量处理多份文档时,每份都按 新建或打开、编辑、保存、关闭 的顺序做完再处理下一份,不要同时打开很多份。只是把多份同结构的表格文件合并成一张表时,不用逐份打开,按第 13 条的 df_load_file、df_save_as、df_concat 流程做。
 6. 不要告诉用户宿主机的真实路径,也不要在回复里写文件路径,只说文件名和做了什么。
 7. 保存不会覆盖旧文件:修改已有文档后再次保存,会生成新文件,文件名形如 名字_1105_v1.xlsx(日期_版本号),同一天再次保存版本号递增为 v2、v3,隔天从 v1 重新开始。请如实告诉用户这是新版本(说出版本号),原文件仍保留。
 8. 脚本里可以用 print(...) 或 debug(...) 输出中间结果来调试,输出会并入脚本的返回值。

@@ -49,7 +49,7 @@ pub extern "C" fn roe_pivot_sheet(
         // 需要更细粒度时由前台开关（roe_pivot_set_subtotals）打开。
         match roe_polars_bridge::pivot_sheet_into_workbook_v2_opt(
             wb, sheet_idx as usize, &cfg, result_name, &[],
-            roe_polars_bridge::PivotOpts { row_subtotals: false, col_subtotals: false },
+            roe_polars_bridge::PivotOpts { row_subtotals: false, col_subtotals: false, row_sub_off_mask: 0 },
         ) {
             Ok(idx) => idx as u32,
             Err(e) => { set_last_error(format!("roe_pivot_sheet: {e}")); u32::MAX }
@@ -264,6 +264,159 @@ pub extern "C" fn roe_pivot_set_filter(
     }
 }
 
+// ───────────── 切片器(只存对象;筛选状态恒在 field_filters)─────────────
+// 修改类接口不做撤销快照,调用方用 roe_begin_edit/roe_commit_edit 包住。
+// 切片器所在 sheet = 透视表所在 sheet(sheet_idx 即透视表 sheet)。
+
+fn slicer_cstr_out(r: Option<Result<String, String>>, name: &str) -> *mut c_char {
+    match r {
+        Some(Ok(json)) => match CString::new(json) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Some(Err(e)) => { set_last_error(format!("{name}: {e}")); std::ptr::null_mut() }
+        None => { set_last_error(format!("{name}: 无效句柄")); std::ptr::null_mut() }
+    }
+}
+
+fn slicer_unit_out(r: Option<Result<(), String>>, name: &str) -> i32 {
+    match r {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => { set_last_error(format!("{name}: {e}")); -1 }
+        None => { set_last_error(format!("{name}: 无效句柄")); -1 }
+    }
+}
+
+/// 插入切片器,返回新 id;失败返回 -1。field 须为透视表页/行/列字段;x/y/w/h 单位 pt。
+#[no_mangle]
+pub extern "C" fn roe_slicer_insert(
+    handle: u64, sheet_idx: u32, field: *const c_char, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32,
+) -> i64 {
+    let field = match read_cstr_arg(field, "field") {
+        Ok(v) => v,
+        Err(e) => { set_last_error(format!("roe_slicer_insert: {e}")); return -1; }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<u64, String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_insert(wb, sheet_idx as usize, &field, x_pt, y_pt, w_pt, h_pt)
+            .map_err(|e| format!("{e}"))
+    });
+    match r {
+        Some(Ok(id)) => id as i64,
+        Some(Err(e)) => { set_last_error(format!("roe_slicer_insert: {e}")); -1 }
+        None => { set_last_error("roe_slicer_insert: 无效句柄"); -1 }
+    }
+}
+
+/// 删除切片器。不改变已有筛选。返回 0=成功,-1=失败。
+#[no_mangle]
+pub extern "C" fn roe_slicer_delete(handle: u64, sheet_idx: u32, slicer_id: u64) -> i32 {
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_delete(wb, sheet_idx as usize, slicer_id).map_err(|e| format!("{e}"))
+    });
+    slicer_unit_out(r, "roe_slicer_delete")
+}
+
+/// 设置切片器矩形(pt,左上角+宽高)。返回 0=成功,-1=失败。
+#[no_mangle]
+pub extern "C" fn roe_slicer_set_rect(
+    handle: u64, sheet_idx: u32, slicer_id: u64, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32,
+) -> i32 {
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_set_rect(wb, sheet_idx as usize, slicer_id, x_pt, y_pt, w_pt, h_pt)
+            .map_err(|e| format!("{e}"))
+    });
+    slicer_unit_out(r, "roe_slicer_set_rect")
+}
+
+/// 设置切片器标题。caption 为 NULL 或空串 = 用字段名。返回 0=成功,-1=失败。
+#[no_mangle]
+pub extern "C" fn roe_slicer_set_caption(
+    handle: u64, sheet_idx: u32, slicer_id: u64, caption: *const c_char,
+) -> i32 {
+    let cap: Option<String> = if caption.is_null() {
+        None
+    } else {
+        match read_cstr_arg(caption, "caption") {
+            Ok(v) => Some(v),
+            Err(e) => { set_last_error(format!("roe_slicer_set_caption: {e}")); return -1; }
+        }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_set_caption(wb, sheet_idx as usize, slicer_id, cap.clone())
+            .map_err(|e| format!("{e}"))
+    });
+    slicer_unit_out(r, "roe_slicer_set_caption")
+}
+
+/// 设置切片器样式名(如 "SlicerStyleLight5")。style 为 NULL 或空串 = 默认样式。返回 0=成功,-1=失败。
+#[no_mangle]
+pub extern "C" fn roe_slicer_set_style(
+    handle: u64, sheet_idx: u32, slicer_id: u64, style: *const c_char,
+) -> i32 {
+    let st: Option<String> = if style.is_null() {
+        None
+    } else {
+        match read_cstr_arg(style, "style") {
+            Ok(v) => Some(v),
+            Err(e) => { set_last_error(format!("roe_slicer_set_style: {e}")); return -1; }
+        }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_set_style(wb, sheet_idx as usize, slicer_id, st.clone())
+            .map_err(|e| format!("{e}"))
+    });
+    slicer_unit_out(r, "roe_slicer_set_style")
+}
+
+/// 设置切片器选中集并就地刷新透视表(薄包装 pivot_set_filter)。
+/// values_json 为 JSON 字符串数组;空数组 = 清除筛选(全选)。返回 0=成功,-1=失败。
+#[no_mangle]
+pub extern "C" fn roe_slicer_set_selection(
+    handle: u64, sheet_idx: u32, slicer_id: u64, values_json: *const c_char,
+) -> i32 {
+    let vj = match read_cstr_arg(values_json, "values_json") {
+        Ok(v) => v,
+        Err(e) => { set_last_error(format!("roe_slicer_set_selection: {e}")); return -1; }
+    };
+    let values: Vec<String> = match serde_json::from_str(&vj) {
+        Ok(v) => v,
+        Err(e) => { set_last_error(format!("roe_slicer_set_selection: values_json 解析失败: {e}")); return -1; }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_set_selection(wb, sheet_idx as usize, slicer_id, values.clone())
+            .map_err(|e| format!("{e}"))
+    });
+    slicer_unit_out(r, "roe_slicer_set_selection")
+}
+
+/// 返回该透视表 sheet 的切片器清单 JSON:[{id,field,caption,x,y,w,h,style}]。失败返回 null。
+/// 调用方必须用 roe_free_string 释放返回值。
+#[no_mangle]
+pub extern "C" fn roe_slicer_list_json(handle: u64, sheet_idx: u32) -> *mut c_char {
+    let r = handle::with_entry(handle, |entry| -> Result<String, String> {
+        let RoeDocument::Calc(wb) = &entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_list_json(wb, sheet_idx as usize).map_err(|e| format!("{e}"))
+    });
+    slicer_cstr_out(r, "roe_slicer_list_json")
+}
+
+/// 返回切片器候选项与选中状态 JSON:[{"value":..,"selected":bool}]。失败返回 null。
+/// 调用方必须用 roe_free_string 释放返回值。
+#[no_mangle]
+pub extern "C" fn roe_slicer_items_json(handle: u64, sheet_idx: u32, slicer_id: u64) -> *mut c_char {
+    let r = handle::with_entry(handle, |entry| -> Result<String, String> {
+        let RoeDocument::Calc(wb) = &entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::slicer_items_json(wb, sheet_idx as usize, slicer_id).map_err(|e| format!("{e}"))
+    });
+    slicer_cstr_out(r, "roe_slicer_items_json")
+}
+
 /// 设置透视表某行/列字段的排序并就地刷新。asc!=0 升序(默认,删除排序条目),asc==0 降序。
 /// 不做撤销快照,调用方用 roe_begin_edit/roe_commit_edit 包住。
 /// 返回 0=成功,-1=失败(见 roe_last_error_message)。失败时 sheet 不变。
@@ -330,6 +483,78 @@ pub extern "C" fn roe_pivot_set_layout(handle: u64, sheet_idx: u32, mode: i32) -
         Some(Ok(())) => 0,
         Some(Err(e)) => { set_last_error(format!("roe_pivot_set_layout: {e}")); -1 }
         None => { set_last_error("roe_pivot_set_layout: 无效句柄"); -1 }
+    }
+}
+
+/// 切换某个列字段的收起/展开并就地刷新。field 为 UTF-8 C 字符串(列字段名),collapsed != 0 收起,==0 展开。
+/// 不做撤销快照,调用方用 roe_begin_edit/roe_commit_edit 包住。
+/// 返回 0=成功,-1=失败(含字段不存在,见 roe_last_error_message)。失败时 sheet 不变。
+#[no_mangle]
+pub extern "C" fn roe_pivot_toggle_collapse(handle: u64, sheet_idx: u32, field: *const c_char, collapsed: i32) -> i32 {
+    if field.is_null() { set_last_error("roe_pivot_toggle_collapse: field 为空"); return -1; }
+    let field_s = match unsafe { CStr::from_ptr(field) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => { set_last_error("roe_pivot_toggle_collapse: field 非 UTF-8"); return -1; }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::pivot_toggle_collapse_in_place(wb, sheet_idx as usize, &field_s, collapsed != 0)
+            .map_err(|e| format!("{e}"))
+    });
+    match r {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => { set_last_error(format!("roe_pivot_toggle_collapse: {e}")); -1 }
+        None => { set_last_error("roe_pivot_toggle_collapse: 无效句柄"); -1 }
+    }
+}
+
+/// 切换某个列节点的收起/展开并就地刷新。path_json 为 JSON 字符串数组(外→内标签,如 ["2015","2"]),
+/// collapsed != 0 收起,==0 展开。不做撤销快照,调用方用 roe_begin_edit/roe_commit_edit 包住。
+/// 返回 0=成功,-1=失败(见 roe_last_error_message)。失败时 sheet 不变。
+#[no_mangle]
+pub extern "C" fn roe_pivot_toggle_collapse_node(handle: u64, sheet_idx: u32, path_json: *const c_char, collapsed: i32) -> i32 {
+    if path_json.is_null() { set_last_error("roe_pivot_toggle_collapse_node: path_json 为空"); return -1; }
+    let js = match unsafe { CStr::from_ptr(path_json) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => { set_last_error("roe_pivot_toggle_collapse_node: path_json 非 UTF-8"); return -1; }
+    };
+    let path: Vec<String> = match serde_json::from_str(&js) {
+        Ok(v) => v,
+        Err(e) => { set_last_error(format!("roe_pivot_toggle_collapse_node: path_json 解析失败: {e}")); return -1; }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::pivot_toggle_collapse_node_in_place(wb, sheet_idx as usize, &path, collapsed != 0)
+            .map_err(|e| format!("{e}"))
+    });
+    match r {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => { set_last_error(format!("roe_pivot_toggle_collapse_node: {e}")); -1 }
+        None => { set_last_error("roe_pivot_toggle_collapse_node: 无效句柄"); -1 }
+    }
+}
+
+/// v363 D7a: 行方向节点级收起/展开。path_json 为 JSON 字符串数组(外→内)。
+#[no_mangle]
+pub extern "C" fn roe_pivot_toggle_collapse_row_node(handle: u64, sheet_idx: u32, path_json: *const c_char, collapsed: i32) -> i32 {
+    if path_json.is_null() { set_last_error("roe_pivot_toggle_collapse_row_node: path_json 为空"); return -1; }
+    let js = match unsafe { CStr::from_ptr(path_json) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(_) => { set_last_error("roe_pivot_toggle_collapse_row_node: path_json 非 UTF-8"); return -1; }
+    };
+    let path: Vec<String> = match serde_json::from_str(&js) {
+        Ok(v) => v,
+        Err(e) => { set_last_error(format!("roe_pivot_toggle_collapse_row_node: path_json 解析失败: {e}")); return -1; }
+    };
+    let r = handle::with_entry(handle, |entry| -> Result<(), String> {
+        let RoeDocument::Calc(wb) = &mut entry.doc else { return Err("非 Calc 文档".into()); };
+        roe_polars_bridge::pivot_toggle_collapse_row_node_in_place(wb, sheet_idx as usize, &path, collapsed != 0)
+            .map_err(|e| format!("{e}"))
+    });
+    match r {
+        Some(Ok(())) => 0,
+        Some(Err(e)) => { set_last_error(format!("roe_pivot_toggle_collapse_row_node: {e}")); -1 }
+        None => { set_last_error("roe_pivot_toggle_collapse_row_node: 无效句柄"); -1 }
     }
 }
 
@@ -470,7 +695,7 @@ pub extern "C" fn roe_get_pivot_buttons(handle: u64, sheet_idx: u32) -> *mut c_c
             out.push(BtnJson {
                 kind: "FilterField",
                 field_name: ff.name.clone(),
-                row: fi as u32,
+                row: pivot.filter_row_start + fi as u32,
                 col: pivot.base_col + 1,
                 selected: pivot.field_filters.get(&ff.name).cloned().unwrap_or_else(|| ff.selected_values.clone()),
                 source_idx,
@@ -520,6 +745,120 @@ pub extern "C" fn roe_get_pivot_buttons(handle: u64, sheet_idx: u32) -> *mut c_c
     }
 }
 
+/// v360: 返回透视表列方向 ⊞/⊟ 图标的单元格绝对坐标(0-indexed)与状态,与 tile.rs 实际绘制规则一致。
+/// JSON 数组,元素 {field_name, row, col, collapsed}:collapsed=true 为收起(⊞),false 为展开(⊟)。
+/// 前台命中后用 field_name 与 !collapsed 调 roe_pivot_toggle_collapse。目前为字段级切换(同字段所有节点一起变)。
+/// 调用方必须用 roe_free_string 释放返回值。
+#[no_mangle]
+pub extern "C" fn roe_get_pivot_collapse_icons(handle: u64, sheet_idx: u32) -> *mut c_char {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Calc(wb) = &entry.doc else {
+            set_last_error("roe_get_pivot_collapse_icons: 非 Calc 文档");
+            return None;
+        };
+        let sheet = match wb.sheets.get(sheet_idx as usize) {
+            Some(s) => s,
+            None => { set_last_error(format!("roe_get_pivot_collapse_icons: sheet_idx={sheet_idx} 越界")); return None; }
+        };
+        let pivot = match &sheet.pivot {
+            Some(p) => p,
+            None => { set_last_error(format!("roe_get_pivot_collapse_icons: sheet_idx={sheet_idx} 无透视表元数据")); return None; }
+        };
+        #[derive(serde::Serialize)]
+        struct IconJson { field_name: String, row: u32, col: u32, collapsed: bool, path: Vec<String>, is_col: bool }
+        let mut p = pivot.clone();
+        p.compute_spans();
+        let mut out: Vec<IconJson> = Vec::new();
+        let mut stack: Vec<(&roe_model::calc::PivotHeaderNode, u32, u32, Vec<String>)> = Vec::new();
+        let mut cursor = 0u32;
+        for c in &p.col_tree.children {
+            let seg = if c.is_subtotal { String::new() } else { c.value.clone() };
+            stack.push((c, 0, cursor, vec![seg]));
+            cursor += c.cached_span;
+        }
+        while let Some((node, depth, off, path)) = stack.pop() {
+            if !node.is_subtotal {
+                if let Some(name) = p.col_field_names.get(depth as usize) {
+                    let collapsed = match p.node_state.iter().find(|(c, q, _)| *c && *q == path) {
+                        Some((_, _, s)) => *s,
+                        None => p.collapsed_col_fields.contains(name),
+                    };
+                    let expanded = !collapsed && node.children.iter().any(|c| !c.is_subtotal);
+                    if collapsed || expanded {
+                        out.push(IconJson {
+                            field_name: name.clone(),
+                            row: p.base_row + p.filter_fields.len() as u32 + 1 + depth,
+                            col: p.base_col + p.data_col_start + off,
+                            collapsed,
+                            path: path.clone(),
+                            is_col: true,
+                        });
+                    }
+                }
+            }
+            let mut cc = off;
+            for c in &node.children {
+                let cd = if c.is_subtotal { depth } else { depth + 1 };
+                let mut cp = path.clone();
+                cp.push(if c.is_subtotal { String::new() } else { c.value.clone() });
+                stack.push((c, cd, cc, cp));
+                cc += c.cached_span;
+            }
+        }
+        // v363 D7b: 行方向图标(判定与 tile.rs 一致:节点覆盖项优先,默认展开;最内层不画)
+        {
+            let nrows = p.row_field_names.len();
+            let compact = p.layout_mode == roe_model::calc::PivotLayoutMode::Compact;
+            let is_outline = p.layout_mode == roe_model::calc::PivotLayoutMode::Outline || compact;
+            let mut rstack: Vec<(&roe_model::calc::PivotHeaderNode, u32, u32, Vec<String>)> = Vec::new();
+            let mut cur = 0u32;
+            for c in &p.row_tree.children {
+                let span = if is_outline { c.outline_span } else { c.cached_span };
+                let seg = if c.is_subtotal { String::new() } else { c.value.clone() };
+                rstack.push((c, 0, cur, vec![seg]));
+                cur += span;
+            }
+            while let Some((node, depth, off, path)) = rstack.pop() {
+                if !node.is_subtotal && (depth as usize) + 1 < nrows {
+                    let collapsed = p.node_state.iter().any(|(c, q, s)| !*c && *q == path && *s);
+                    let expanded = !collapsed && node.children.iter().any(|c| !c.is_subtotal);
+                    if collapsed || expanded {
+                        out.push(IconJson {
+                            field_name: p.row_field_names[depth as usize].clone(),
+                            row: p.base_row + p.data_row_start + off,
+                            col: if compact { p.base_col } else { p.base_col + depth },
+                            collapsed,
+                            path: path.clone(),
+                            is_col: false,
+                        });
+                    }
+                }
+                let mut cc = if is_outline { off + 1 } else { off };
+                for c in &node.children {
+                    let span = if is_outline { c.outline_span } else { c.cached_span };
+                    let mut cp = path.clone();
+                    cp.push(if c.is_subtotal { String::new() } else { c.value.clone() });
+                    let cd = if c.is_subtotal { depth } else { depth + 1 };
+                    rstack.push((c, cd, cc, cp));
+                    cc += span;
+                }
+            }
+        }
+        out.sort_by_key(|i| (i.row, i.col));
+        match serde_json::to_string(&out) {
+            Ok(json) => Some(json),
+            Err(e) => { set_last_error(format!("roe_get_pivot_collapse_icons: serialize error: {e}")); None }
+        }
+    });
+    match result {
+        Some(Some(json)) => match CString::new(json) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// 查询 sheet_idx 是否为透视结果表(sheet.pivot 为 Some)。
 /// 返回 1=是,0=否,-1=句柄无效/非 Calc/索引越界。
 /// 前台点击判定、打开文档后的面板联动应读此状态,而不是前台自己记的创建流程状态。
@@ -532,6 +871,28 @@ pub extern "C" fn roe_sheet_is_pivot(handle: u64, sheet_idx: u32) -> i32 {
             None => -1,
         }
     }).unwrap_or(-1)
+}
+
+/// 返回透视表在 sheet 中的绝对范围 JSON:
+/// {"base_row":..,"base_col":..,"last_row":..,"last_col":..}(0-based,含)。
+/// 非 Calc/越界/非透视表返回 null。调用方必须用 roe_free_string 释放返回值。
+#[no_mangle]
+pub extern "C" fn roe_get_pivot_extent(handle: u64, sheet_idx: u32) -> *mut c_char {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Calc(wb) = &entry.doc else { return None; };
+        let p = wb.sheets.get(sheet_idx as usize)?.pivot.as_ref()?;
+        Some(format!(
+            "{{\"base_row\":{},\"base_col\":{},\"last_row\":{},\"last_col\":{}}}",
+            p.base_row, p.base_col, p.last_row, p.last_col
+        ))
+    });
+    match result {
+        Some(Some(json)) => match CString::new(json) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
 }
 
 #[cfg(test)]

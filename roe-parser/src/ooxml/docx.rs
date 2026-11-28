@@ -5089,7 +5089,7 @@ fn read_document<R: Read + std::io::Seek>(
                                             // 调用者，改动面较大），推迟到方向B（渲染管线）
                                             // 开工时一并处理。当前硬编码false，不影响其余
                                             // 三种strike场景（strikeH/TLBR/BLTR）正常工作。
-                                            needs_vertical_strike: false,
+                                            needs_vertical_strike: false, base_pt: 0.0,
                                         }),
                                         ..Default::default()
                                     });
@@ -5142,7 +5142,7 @@ fn read_document<R: Read + std::io::Seek>(
                                     height_pt,
                                     depth_pt,
                                     display_list,
-                                    needs_vertical_strike: false,
+                                    needs_vertical_strike: false, base_pt: 0.0,
                                 }),
                                 ..Default::default()
                             });
@@ -6023,7 +6023,7 @@ fn parse_isolated_paragraphs(xml_chunk: &str) -> Vec<Paragraph> {
 /// m:r/m:t（文本）、m:f（分数）、m:rad（根号，含degHide分支）、
 /// m:sSup/m:sSub/m:sSubSup（上下标）、m:nary（大型运算符，含chr映射）。
 /// 未识别标签兜底：忽略容器语义，仅拼接内部文本，不 panic。
-fn parse_omml_to_latex(xml_chunk: &str) -> String {
+pub(crate) fn parse_omml_to_latex(xml_chunk: &str) -> String {
     // DOCX-8-v1(h) 修复：parts从Vec<String>改为Vec<(Vec<u8>, String)>，
     // 记录每个已收集片段"来自哪个标签"，不再依赖数组下标顺序(first()/get(1)/
     // get(2))做语义判断。
@@ -6583,7 +6583,7 @@ fn parse_omml_to_latex(xml_chunk: &str) -> String {
                 if name.as_slice() == b"m:t" {
                     in_t = false;
                     if let Some(frame) = stack.last_mut() {
-                        frame.parts.push((b"m:t".to_vec(), t_buf.clone()));
+                        frame.parts.push((b"m:t".to_vec(), super::math_unicode::normalize_math_text(&t_buf)));
                     }
                     t_buf.clear();
                 } else if CONTAINER_TAGS.contains(&name.as_slice()) {

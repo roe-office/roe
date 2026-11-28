@@ -376,7 +376,7 @@ pub fn compute_pivot_data_matrix(
     df: &DataFrame,
     row_fields: &[String],
     col_fields: &[String],
-    value_fields: &[PivotValueFieldSpec], row_subtotals: bool, col_subtotals: bool) -> Result<roe_model::calc::PivotDataMatrix, BridgeError> {
+    value_fields: &[PivotValueFieldSpec], row_subtotals: bool, col_subtotals: bool, extra_col_depths: &[usize], extra_row_depths: &[usize]) -> Result<roe_model::calc::PivotDataMatrix, BridgeError> {
     let mut matrix = roe_model::calc::PivotDataMatrix::default();
 
     let mut group_cols: Vec<String> = Vec::new();
@@ -709,6 +709,86 @@ pub fn compute_pivot_data_matrix(
         }
     }
 
+    // v362: 节点级收起——为被收起的列节点(前缀长度 e)补"列前缀键"(不带空串)。
+    // 行方向三种键:完整行路径、行小计前缀+[""]、[](行总计)。extra_col_depths 为空时整块不执行。
+    for &e in extra_col_depths {
+        if e == 0 || e >= col_fields.len() { continue; }
+        let cprefix: Vec<String> = col_fields[..e].to_vec();
+        let mut ks: Vec<usize> = vec![row_fields.len()];
+        if row_subtotals { for k in 1..row_fields.len() { ks.push(k); } }
+        if !row_fields.is_empty() { ks.push(0); }
+        for k in ks {
+            let mut gc: Vec<String> = row_fields[..k].to_vec();
+            gc.extend(cprefix.iter().cloned());
+            let gexprs: Vec<Expr> = gc.iter().map(|c| col(c.as_str())).collect();
+            for (vidx, vf) in value_fields.iter().enumerate() {
+                let agg_expr = build_agg_expr(&vf.source_column, &vf.agg);
+                let grouped = lf.clone().group_by(gexprs.clone()).agg([agg_expr]).collect()?;
+                for i in 0..grouped.height() {
+                    let mut row_path: Vec<String> = Vec::new();
+                    for fname in row_fields[..k].iter() {
+                        let sr = grouped.column(fname)?;
+                        row_path.push(anyvalue_to_display_string(&sr.get(i)?));
+                    }
+                    if k > 0 && k < row_fields.len() { row_path.push(String::new()); }
+                    let mut col_path: Vec<String> = Vec::new();
+                    for fname in cprefix.iter() {
+                        let sc = grouped.column(fname)?;
+                        col_path.push(anyvalue_to_display_string(&sc.get(i)?));
+                    }
+                    let result_col_name = format!("{}_agg", vf.source_column);
+                    let val_series = grouped.column(&result_col_name)
+                        .or_else(|_| grouped.column(&vf.source_column))?;
+                    if let AnyValue::Null = val_series.get(i)? { continue; }
+                    let val: f64 = val_series.get(i)?.try_extract::<f64>().unwrap_or(0.0);
+                    matrix.insert(row_path, col_path, vidx, val);
+                }
+            }
+        }
+    }
+
+    // v363 D7a: 节点级收起——为被收起的行节点补"行前缀键"(row_fields[..e],不带空串,不依赖小计开关)。
+    // 列键形态:完整列路径、列小计前缀+[""]、[](列总计)、extra_col_depths 的列前缀(行列同时收起的交叉格)。
+    // extra_row_depths 为空时整块不执行。
+    for &e in extra_row_depths {
+        if e == 0 || e >= row_fields.len() { continue; }
+        let rprefix: Vec<String> = row_fields[..e].to_vec();
+        let mut forms: Vec<(usize, bool)> = vec![(col_fields.len(), false)];
+        if col_subtotals { for kc in 1..col_fields.len() { forms.push((kc, true)); } }
+        if !col_fields.is_empty() { forms.push((0, false)); }
+        for &e2 in extra_col_depths { if e2 > 0 && e2 < col_fields.len() { forms.push((e2, false)); } }
+        forms.sort();
+        forms.dedup();
+        for (kc, with_empty) in forms {
+            let mut gc: Vec<String> = rprefix.clone();
+            gc.extend(col_fields[..kc].iter().cloned());
+            let gexprs: Vec<Expr> = gc.iter().map(|c| col(c.as_str())).collect();
+            for (vidx, vf) in value_fields.iter().enumerate() {
+                let agg_expr = build_agg_expr(&vf.source_column, &vf.agg);
+                let grouped = lf.clone().group_by(gexprs.clone()).agg([agg_expr]).collect()?;
+                for i in 0..grouped.height() {
+                    let mut row_path: Vec<String> = Vec::with_capacity(e);
+                    for fname in rprefix.iter() {
+                        let sr = grouped.column(fname)?;
+                        row_path.push(anyvalue_to_display_string(&sr.get(i)?));
+                    }
+                    let mut col_path: Vec<String> = Vec::with_capacity(kc + 1);
+                    for fname in col_fields[..kc].iter() {
+                        let sc = grouped.column(fname)?;
+                        col_path.push(anyvalue_to_display_string(&sc.get(i)?));
+                    }
+                    if with_empty { col_path.push(String::new()); }
+                    let result_col_name = format!("{}_agg", vf.source_column);
+                    let val_series = grouped.column(&result_col_name)
+                        .or_else(|_| grouped.column(&vf.source_column))?;
+                    if let AnyValue::Null = val_series.get(i)? { continue; }
+                    let val: f64 = val_series.get(i)?.try_extract::<f64>().unwrap_or(0.0);
+                    matrix.insert(row_path, col_path, vidx, val);
+                }
+            }
+        }
+    }
+
     // GrandTotal：只要 row_fields 或 col_fields 至少一个非空就需要
     // （两者都空的场景已在函数开头 group_cols.is_empty() 分支处理过，这里不会重复）
     if !row_fields.is_empty() || !col_fields.is_empty() {
@@ -793,7 +873,11 @@ fn build_agg_expr(source_column: &str, agg: &str) -> Expr {
     let result_name = format!("{}_agg", source_column);
     match agg {
         "mean" => c.mean().alias(result_name),
-        "count" => c.count().alias(result_name),
+        // v350: Count 在整组都是缺失值时返回 Null(Excel 显示为空),而不是 0
+        "count" => when(c.clone().count().gt(lit(0u32)))
+            .then(c.count().cast(DataType::Float64))
+            .otherwise(lit(NULL))
+            .alias(result_name),
         "min" => c.min().alias(result_name),
         "max" => c.max().alias(result_name),
         _ => c.sum().alias(result_name),
@@ -805,7 +889,7 @@ fn aggregate_column(df: &DataFrame, source_column: &str, agg: &str) -> Result<Op
     let s = col.as_materialized_series();
     let v = match agg {
         "mean" => s.mean(),
-        "count" => Some(s.len() as f64),
+        "count" => Some((s.len() - s.null_count()) as f64),
         "min" => s.min::<f64>().ok().flatten(),
         "max" => s.max::<f64>().ok().flatten(),
         _ => s.sum::<f64>().ok(),
@@ -970,10 +1054,21 @@ fn pivot_v2_insert_path(root: &mut PivotHeaderNode, path: &[String]) {
 /// N 个字段得 N-1 级；最内层叶子无子节点，不加。小计叶子在递归之后才追加，
 /// 不会被再次处理。
 fn pivot_v2_insert_subtotals_rec(node: &mut PivotHeaderNode, is_root: bool) {
+    // 外部只在根节点调用;掩码为 0 即全部层级都画小计
+    let _ = is_root;
+    pivot_v2_insert_subtotals_masked(node, -1, 0);
+}
+
+/// v351: 带逐层掩码的小计生成。depth=-1 为虚拟根,第一层字段节点 depth=0。
+/// off_mask 第 depth 位为 1 时,该层节点不追加小计叶子。
+fn pivot_v2_insert_subtotals_masked(node: &mut PivotHeaderNode, depth: i32, off_mask: u64) {
     for child in node.children.iter_mut() {
-        pivot_v2_insert_subtotals_rec(child, false);
+        pivot_v2_insert_subtotals_masked(child, depth + 1, off_mask);
     }
-    if is_root || node.children.is_empty() {
+    if depth < 0 || node.children.is_empty() {
+        return;
+    }
+    if depth < 64 && ((off_mask >> (depth as u32)) & 1) == 1 {
         return;
     }
     let label = node.value.clone();
@@ -1010,7 +1105,13 @@ fn pivot_v2_unique_sorted(df: &DataFrame, field: &str) -> Result<Vec<String>, Br
             }
         });
     } else {
-        vals.sort();
+        // v345: 文本字段空白项也排最后(空串字典序最小,默认会排最前;Excel/WPS/ONLYOFFICE 都在最后)
+        vals.sort_by(|a, b| match (a.is_empty(), b.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => a.cmp(b),
+        });
     }
     Ok(vals)
 }
@@ -1027,23 +1128,47 @@ fn pivot_v2_cartesian_paths_sorted(
     field_names: &[String],
     sort: &[(String, bool)],
 ) -> Result<Vec<Vec<String>>, BridgeError> {
-    let mut paths: Vec<Vec<String>> = vec![vec![]];
+    // v336 ROOT-142e: 只保留数据里真实出现的路径(Excel 默认行为,showAll=0),
+    // 不再是各字段取值的笛卡尔积;顺序仍按各字段的排序位置,与之前一致。
+    if field_names.is_empty() {
+        return Ok(vec![vec![]]);
+    }
+    let mut ordered: Vec<Vec<String>> = Vec::with_capacity(field_names.len());
     for fname in field_names {
         let mut values = pivot_v2_unique_sorted(df, fname)?;
         if sort.iter().any(|(n, asc)| n == fname && !*asc) {
             values.reverse();
+            // v345: 反转会把空白带到最前,Excel 降序时空白仍在最后;稳定排序,其余相对顺序不变
+            values.sort_by_key(|v| v.is_empty());
         }
-        let mut new_paths: Vec<Vec<String>> = Vec::with_capacity(paths.len() * values.len().max(1));
-        for p in &paths {
-            for v in &values {
-                let mut np = p.clone();
-                np.push(v.clone());
-                new_paths.push(np);
+        ordered.push(values);
+    }
+    let mut cols: Vec<Vec<String>> = Vec::with_capacity(field_names.len());
+    for fname in field_names {
+        let series = df.column(fname)?.as_materialized_series();
+        let mut v = Vec::with_capacity(series.len());
+        for i in 0..series.len() {
+            v.push(anyvalue_to_display_string(&series.get(i)?));
+        }
+        cols.push(v);
+    }
+    let n_rows = cols[0].len();
+    let mut seen: std::collections::BTreeSet<Vec<usize>> = std::collections::BTreeSet::new();
+    for r in 0..n_rows {
+        let mut key = Vec::with_capacity(cols.len());
+        let mut ok = true;
+        for (fi, col) in cols.iter().enumerate() {
+            match ordered[fi].iter().position(|x| x == &col[r]) {
+                Some(pos) => key.push(pos),
+                None => { ok = false; break; }
             }
         }
-        paths = new_paths;
+        if ok { seen.insert(key); }
     }
-    Ok(paths)
+    Ok(seen
+        .into_iter()
+        .map(|key| key.iter().enumerate().map(|(fi, &pos)| ordered[fi][pos].clone()).collect())
+        .collect())
 }
 
 /// 从原始明细数据现场构建完整的树状 PivotMeta，并作为新 Sheet 追加到 workbook。
@@ -1073,11 +1198,13 @@ pub fn pivot_sheet_into_workbook_v2_ex(
 pub struct PivotOpts {
     pub row_subtotals: bool,
     pub col_subtotals: bool,
+    /// v351: 行字段逐层小计关闭掩码(第 k 位=1 不画第 k 层小计)
+    pub row_sub_off_mask: u64,
 }
 
 impl Default for PivotOpts {
     fn default() -> Self {
-        Self { row_subtotals: true, col_subtotals: true }
+        Self { row_subtotals: true, col_subtotals: true, row_sub_off_mask: 0 }
     }
 }
 
@@ -1090,6 +1217,45 @@ pub fn pivot_sheet_into_workbook_v2_opt(
     result_sheet_name: String,
     sort: &[(String, bool)],
     opts: PivotOpts,
+) -> Result<usize, BridgeError> {
+    pivot_sheet_into_workbook_v2_aggs(workbook, sheet_idx, cfg, result_sheet_name, sort, opts, &[])
+}
+
+/// v354: 单个值字段聚合名归一(未知/空返回 None,调用方回退整表 agg)
+fn norm_value_agg(a: &str) -> Option<String> {
+    match a {
+        "average" | "avg" | "mean" => Some("mean".to_string()),
+        "countNums" => Some("count".to_string()),
+        "sum" | "count" | "min" | "max" => Some(a.to_string()),
+        _ => None,
+    }
+}
+
+/// v354: 带"每个值字段各自聚合方式"的构建入口。value_aggs 与 cfg.values 按下标对应;
+/// 缺项/空串/未知名 => 回退 cfg.agg(旧行为)。
+pub fn pivot_sheet_into_workbook_v2_aggs(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    cfg: &PivotConfig,
+    result_sheet_name: String,
+    sort: &[(String, bool)],
+    opts: PivotOpts,
+    value_aggs: &[String],
+) -> Result<usize, BridgeError> {
+    pivot_sheet_into_workbook_v2_aggs_ex(workbook, sheet_idx, cfg, result_sheet_name, sort, opts, value_aggs, &[], &[])
+}
+
+/// v362: 同 _aggs,另给"需额外计算列前缀键的深度集合"(节点级收起用);空集合=旧行为。
+pub fn pivot_sheet_into_workbook_v2_aggs_ex(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    cfg: &PivotConfig,
+    result_sheet_name: String,
+    sort: &[(String, bool)],
+    opts: PivotOpts,
+    value_aggs: &[String],
+    extra_col_depths: &[usize],
+    extra_row_depths: &[usize],
 ) -> Result<usize, BridgeError> {
     let row_subtotals = opts.row_subtotals;
     let col_subtotals = opts.col_subtotals;
@@ -1127,7 +1293,11 @@ pub fn pivot_sheet_into_workbook_v2_opt(
     let row_field_names = cfg.rows.clone();
     let col_field_names = cfg.cols.clone();
     let value_fields: Vec<PivotValueFieldSpec> = cfg.values.iter()
-        .map(|name| PivotValueFieldSpec { source_column: name.clone(), agg: cfg.agg.clone() })
+        .enumerate()
+        .map(|(i, name)| PivotValueFieldSpec {
+            source_column: name.clone(),
+            agg: value_aggs.get(i).and_then(|a| norm_value_agg(a)).unwrap_or_else(|| cfg.agg.clone()),
+        })
         .collect();
     let n_values = value_fields.len().max(1);
 
@@ -1147,11 +1317,11 @@ pub fn pivot_sheet_into_workbook_v2_opt(
     }
 
     // v337：行方向多级小计(见 pivot_v2_insert_subtotals_rec 注释)
-    if row_subtotals { pivot_v2_insert_subtotals_rec(&mut row_tree, true); }
+    if row_subtotals { pivot_v2_insert_subtotals_masked(&mut row_tree, -1, opts.row_sub_off_mask); }
     // v338：列方向多级小计,M 个列字段得 M-1 级(与行方向共用递归版)
     if col_subtotals { pivot_v2_insert_subtotals_rec(&mut col_tree, true); }
 
-    let data = compute_pivot_data_matrix(&df, &row_field_names, &col_field_names, &value_fields, row_subtotals, col_subtotals)?;
+    let data = compute_pivot_data_matrix(&df, &row_field_names, &col_field_names, &value_fields, row_subtotals, col_subtotals, extra_col_depths, extra_row_depths)?;
 
     let filter_fields: Vec<PivotFieldDef> = cfg.filters.keys()
         .map(|k| PivotFieldDef::new(k.clone()))
@@ -1175,11 +1345,24 @@ pub fn pivot_sheet_into_workbook_v2_opt(
         "mean" | "avg" | "average" => "mean".to_string(),
         other => other.to_string(),
     };
-    let value_field_defs: Vec<PivotFieldDef> = cfg.values.iter()
-        .map(|name| {
-            let mut def = PivotFieldDef::new(format!("{}的{}", name, agg_suffix));
+    let value_field_defs: Vec<PivotFieldDef> = cfg.values.iter().enumerate()
+        .map(|(i, name)| {
+            let a = value_fields[i].agg.as_str();
+            let suffix = match a {
+                "sum" => "Sum",
+                "mean" | "avg" | "average" => "Average",
+                "count" => "Count",
+                "min" => "Min",
+                "max" => "Max",
+                other => other,
+            };
+            let norm: String = match a {
+                "mean" | "avg" | "average" => "mean".to_string(),
+                other => other.to_string(),
+            };
+            let mut def = PivotFieldDef::new(format!("{}的{}", name, suffix));
             def.source_field = Some(name.clone());
-            def.agg = Some(agg_norm.clone());
+            def.agg = Some(norm);
             def
         })
         .collect();
@@ -1204,6 +1387,7 @@ pub fn pivot_sheet_into_workbook_v2_opt(
         data,
         hide_row_subtotals: !row_subtotals,
         hide_col_subtotals: !col_subtotals,
+        row_subtotal_off_mask: opts.row_sub_off_mask,
         ..Default::default()
     };
     meta.compute_spans();
@@ -1263,15 +1447,50 @@ pub fn refresh_pivot_in_place(workbook: &mut Workbook, sheet_idx: usize) -> Resu
         filters.insert(k.clone(), v.clone());
     }
 
+    // v362: 列深度判定(按需深度)。无覆盖项时与 v360 的"遇到第一个收起字段就停"完全一致;
+    // 收起字段上有被单独展开的节点时,再多建一层。extra_depths=需补列前缀键的深度(可能被剪的层)。
+    let (cfg_cols, new_extra, new_collapsed_cols, extra_depths) = if old.col_fields_full.is_empty() {
+        (old.col_field_names.clone(), old.header_layers_extra, old.collapsed_col_fields.clone(), Vec::<usize>::new())
+    } else {
+        let full = &old.col_fields_full;
+        let mut d = full.len();
+        for i in 0..full.len() {
+            if i + 1 == full.len() { d = full.len(); break; }
+            if !old.collapsed_fields.contains(&full[i]) { continue; }
+            let expanded_any = old.node_state.iter().any(|(c, p, st)| *c && p.len() == i + 1 && !*st);
+            if expanded_any { continue; }
+            d = i + 1;
+            break;
+        }
+        let cols: Vec<String> = full[..d].to_vec();
+        let extra = (full.len() - d) as u32;
+        let shown: Vec<String> = cols.iter().filter(|c| old.collapsed_fields.contains(*c)).cloned().collect();
+        let mut ed: Vec<usize> = Vec::new();
+        for e in 1..d {
+            let by_field = old.collapsed_fields.contains(&full[e - 1]);
+            let by_node = old.node_state.iter().any(|(c, p, st)| *c && p.len() == e && *st);
+            if by_field || by_node { ed.push(e); }
+        }
+        (cols, extra, shown, ed)
+    };
+    // v363 D7a: 行方向被收起的节点所在前缀长度(需补"行前缀键")
+    let extra_row_depths: Vec<usize> = (1..old.row_field_names.len())
+        .filter(|e| old.node_state.iter().any(|(c, p, st)| !*c && p.len() == *e && *st))
+        .collect();
     let cfg = PivotConfig {
         rows: old.row_field_names.clone(),
-        cols: old.col_field_names.clone(),
+        cols: cfg_cols,
         values,
         agg: old.agg.clone(),
         filters,
     };
 
-    let tmp_idx = pivot_sheet_into_workbook_v2_opt(
+    // v359: 有日期分组派生列时,临时换入裁剪+补列的源视图(与解析路径一致),算完无论成败都换回
+    let src_view = if old.derived_cols.is_empty() { None } else {
+        old.source_ref.as_deref().and_then(|rf| roe_model::pivot_source::build_source_view(&workbook.sheets[source_idx].cells, rf, &old.derived_cols, old.cache_record_count))
+    };
+    let saved_src = src_view.map(|v| std::mem::replace(&mut workbook.sheets[source_idx].cells, v));
+    let built = pivot_sheet_into_workbook_v2_aggs_ex(
         workbook,
         source_idx,
         &cfg,
@@ -1280,25 +1499,102 @@ pub fn refresh_pivot_in_place(workbook: &mut Workbook, sheet_idx: usize) -> Resu
         PivotOpts {
             row_subtotals: !old.hide_row_subtotals,
             col_subtotals: !old.hide_col_subtotals,
+            row_sub_off_mask: old.row_subtotal_off_mask,
         },
-    )?;
+        &old.value_fields.iter().map(|f| f.agg.clone().unwrap_or_default()).collect::<Vec<String>>(),
+        &extra_depths,
+        &extra_row_depths,
+    );
+    if let Some(orig) = saved_src { workbook.sheets[source_idx].cells = orig; }
+    let tmp_idx = built?;
     let taken = workbook.sheets[tmp_idx].pivot.take();
     workbook.sheets.remove(tmp_idx);
     let mut new_meta = taken.ok_or_else(|| BridgeError::Other("刷新失败:临时 sheet 无 pivot".into()))?;
 
     // 回填需要保留的字段
     new_meta.base_row = old.base_row;
+    new_meta.filter_row_start = old.filter_row_start;
     new_meta.base_col = old.base_col;
     new_meta.source_ref = old.source_ref.clone();
     new_meta.name = old.name.clone();
     new_meta.style_name = old.style_name.clone();
+    new_meta.theme_palette = old.theme_palette.clone();
+    new_meta.theme_palette = old.theme_palette.clone();
     new_meta.layout_mode = old.layout_mode.clone();
     new_meta.subtotals_bottom = old.subtotals_bottom;
+    new_meta.repeat_labels = old.repeat_labels;
+    new_meta.header_layers_extra = new_extra;
+    // v362: 节点级收起:回填覆盖项,并把收起的列节点剪成叶子(数据格取"列前缀键")
+    new_meta.node_state = old.node_state.clone();
+    if !old.col_fields_full.is_empty() && !old.node_state.is_empty() {
+        fn prune_col(node: &mut PivotHeaderNode, d: usize, dd: usize, path: &mut Vec<String>, fields: &[String], st: &[(bool, Vec<String>, bool)], coll: &[String]) {
+            if d + 1 >= dd { return; }
+            let c = match st.iter().find(|(is_col, p, _)| *is_col && p == path) {
+                Some((_, _, s)) => *s,
+                None => coll.iter().any(|f| *f == fields[d]),
+            };
+            if c { node.children.clear(); return; }
+            for ch in node.children.iter_mut() {
+                if ch.is_subtotal { continue; }
+                path.push(ch.value.clone());
+                prune_col(ch, d + 1, dd, path, fields, st, coll);
+                path.pop();
+            }
+        }
+        let dd = new_meta.col_field_names.len();
+        let fields = new_meta.col_field_names.clone();
+        for ch in new_meta.col_tree.children.iter_mut() {
+            if ch.is_subtotal { continue; }
+            let mut path = vec![ch.value.clone()];
+            prune_col(ch, 0, dd, &mut path, &fields, &old.node_state, &old.collapsed_fields);
+        }
+    }
+    // v363 D7a: 收起的行节点剪成叶子(小计子节点随 children 一并清掉);必须在 compute_spans 之前
+    if old.node_state.iter().any(|(c, _, s)| !*c && *s) {
+        fn prune_row(node: &mut PivotHeaderNode, d: usize, nrows: usize, path: &mut Vec<String>, st: &[(bool, Vec<String>, bool)]) {
+            if d + 1 >= nrows { return; }
+            let c = match st.iter().find(|(is_col, p, _)| !*is_col && p == path) {
+                Some((_, _, s)) => *s,
+                None => false,
+            };
+            if c { node.children.clear(); return; }
+            for ch in node.children.iter_mut() {
+                if ch.is_subtotal { continue; }
+                path.push(ch.value.clone());
+                prune_row(ch, d + 1, nrows, path, st);
+                path.pop();
+            }
+        }
+        let nrows = new_meta.row_field_names.len();
+        for ch in new_meta.row_tree.children.iter_mut() {
+            if ch.is_subtotal { continue; }
+            let mut path = vec![ch.value.clone()];
+            prune_row(ch, 0, nrows, &mut path, &old.node_state);
+        }
+    }
+    new_meta.col_fields_full = old.col_fields_full.clone();
+    new_meta.collapsed_fields = old.collapsed_fields.clone();
+    new_meta.value_num_fmts = old.value_num_fmts.clone();
+    new_meta.row_field_num_fmts = old.row_field_num_fmts.clone();
+    new_meta.row_header_caption = old.row_header_caption.clone();
+    new_meta.col_header_caption = old.col_header_caption.clone();
+    new_meta.data_caption = old.data_caption.clone();
+    new_meta.grand_total_caption = old.grand_total_caption.clone();
+    new_meta.collapsed_col_fields = new_collapsed_cols;
+    new_meta.group_item_labels = old.group_item_labels.clone();
+    new_meta.derived_cols = old.derived_cols.clone();
+    new_meta.cache_record_count = old.cache_record_count;
+    new_meta.first_header_row = old.first_header_row;
+    // v334 ROOT-142b: 值字段方向保留;v2 重建时按列方向算过 span,需按旧方向重算
+    new_meta.data_on_rows = old.data_on_rows;
+    new_meta.compute_spans();
     // 重建时按默认(大纲)模式算的数据区起点,拷回模式后必须按新模式重算
     new_meta.data_col_start = pivot_data_col_start(&new_meta.layout_mode, new_meta.row_field_names.len());
     new_meta.last_col = new_meta.data_col_start + new_meta.col_tree.cached_span.max(1) - 1;
     new_meta.field_filters = old.field_filters.clone();
     new_meta.sort = old.sort.clone();
+    new_meta.slicers = old.slicers.clone();
+    new_meta.next_slicer_id = old.next_slicer_id;
     new_meta.row_grand_totals = old.row_grand_totals;
     new_meta.col_grand_totals = old.col_grand_totals;
     // materialize 靠 cells_rect 清旧区域,必须换回旧的
@@ -1317,10 +1613,11 @@ pub fn refresh_pivot_in_place(workbook: &mut Workbook, sheet_idx: usize) -> Resu
 
     // v2 按 cfg.filters.len() 算 data_row_start,这里按真实页字段个数重算
     let n_values = new_meta.value_fields.len().max(1);
-    let col_header_rows = new_meta.col_field_names.len() as u32 + if n_values > 1 { 1 } else { 0 };
+    let col_header_rows = new_meta.col_field_names.len() as u32 + new_meta.header_layers_extra + if n_values > 1 && !new_meta.data_on_rows { 1 } else { 0 };
     new_meta.data_row_start = new_meta.filter_fields.len() as u32 + 1 + col_header_rows;
     let row_leaf_span = new_meta.row_tree.cached_span.max(1);
-    new_meta.last_row = new_meta.data_row_start + row_leaf_span - 1;
+    let row_mult = if new_meta.data_on_rows { n_values as u32 } else { 1 };
+    new_meta.last_row = new_meta.data_row_start + row_leaf_span * row_mult - 1;
 
     let target = workbook
         .sheets
@@ -1401,6 +1698,16 @@ pub fn set_pivot_config_in_place(
         rows.iter().chain(cols.iter()).chain(filters.iter()).collect();
     m.field_filters.retain(|k, _| used.contains(k));
     m.sort.retain(|(n, _)| rows.contains(n) || cols.contains(n));
+    m.slicers.retain(|s| used.contains(&s.field));
+    // v363: 字段结构变更时清理对应方向的节点级收起覆盖项(路径已失效)
+    if old.row_field_names != rows {
+        m.node_state.retain(|(c, _, _)| *c);
+    }
+    let old_cols_eff: &Vec<String> = if old.col_fields_full.is_empty() { &old.col_field_names } else { &old.col_fields_full };
+    if *old_cols_eff != cols {
+        m.node_state.retain(|(c, _, _)| !*c);
+        m.col_fields_full = Vec::new();
+    }
     m.row_field_names = rows;
     m.col_field_names = cols;
 
@@ -1452,6 +1759,7 @@ pub fn pivot_config_value(workbook: &Workbook, sheet_idx: usize) -> Result<serde
         "grand_bottom": pivot.row_grand_totals,
         "grand_right": pivot.col_grand_totals,
         "subtotals_top": !pivot.subtotals_bottom,
+        "repeat_labels": pivot.repeat_labels,
         "layout": match pivot.layout_mode {
             roe_model::calc::PivotLayoutMode::Compact => "compact",
             roe_model::calc::PivotLayoutMode::Outline => "outline",
@@ -1495,6 +1803,144 @@ pub fn pivot_set_filter_in_place(
     Ok(())
 }
 
+/// 切片器:取清单 JSON(SlicerDef 数组)。
+pub fn slicer_list_json(workbook: &Workbook, sheet_idx: usize) -> Result<String, BridgeError> {
+    let meta = workbook.sheets.get(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?
+        .pivot.as_ref()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    serde_json::to_string(&meta.slicers).map_err(|e| BridgeError::Other(format!("序列化失败: {e}")))
+}
+
+fn slicer_meta_mut(workbook: &mut Workbook, sheet_idx: usize) -> Result<&mut PivotMeta, BridgeError> {
+    workbook.sheets.get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?
+        .pivot.as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))
+}
+
+/// 切片器:插入,返回新 id。字段须为页/行/列字段。矩形单位 pt。
+pub fn slicer_insert(
+    workbook: &mut Workbook, sheet_idx: usize, field: &str, x: f32, y: f32, w: f32, h: f32,
+) -> Result<u64, BridgeError> {
+    let meta = slicer_meta_mut(workbook, sheet_idx)?;
+    let known = meta.filter_fields.iter().any(|f| f.name == field)
+        || meta.row_field_names.iter().any(|n| n == field)
+        || meta.col_field_names.iter().any(|n| n == field);
+    if !known {
+        return Err(BridgeError::Other(format!("字段 {field} 不是透视表的页/行/列字段")));
+    }
+    meta.next_slicer_id += 1;
+    let id = meta.next_slicer_id;
+    meta.slicers.push(roe_model::calc::SlicerDef {
+        id, field: field.to_string(), caption: None, x, y, w, h, style: None,
+    });
+    Ok(id)
+}
+
+/// 切片器:删除。不动筛选状态(按 WPS 行为)。
+pub fn slicer_delete(workbook: &mut Workbook, sheet_idx: usize, slicer_id: u64) -> Result<(), BridgeError> {
+    let meta = slicer_meta_mut(workbook, sheet_idx)?;
+    let before = meta.slicers.len();
+    meta.slicers.retain(|s| s.id != slicer_id);
+    if meta.slicers.len() == before {
+        return Err(BridgeError::Other(format!("切片器 id={slicer_id} 不存在")));
+    }
+    Ok(())
+}
+
+/// 切片器:设置完整矩形(pt)。
+pub fn slicer_set_rect(
+    workbook: &mut Workbook, sheet_idx: usize, slicer_id: u64, x: f32, y: f32, w: f32, h: f32,
+) -> Result<(), BridgeError> {
+    let meta = slicer_meta_mut(workbook, sheet_idx)?;
+    let s = meta.slicers.iter_mut().find(|s| s.id == slicer_id)
+        .ok_or_else(|| BridgeError::Other(format!("切片器 id={slicer_id} 不存在")))?;
+    s.x = x; s.y = y; s.w = w; s.h = h;
+    Ok(())
+}
+
+/// 切片器:设置标题。None 或空串 = 用字段名。
+pub fn slicer_set_caption(
+    workbook: &mut Workbook, sheet_idx: usize, slicer_id: u64, caption: Option<String>,
+) -> Result<(), BridgeError> {
+    let meta = slicer_meta_mut(workbook, sheet_idx)?;
+    let s = meta.slicers.iter_mut().find(|s| s.id == slicer_id)
+        .ok_or_else(|| BridgeError::Other(format!("切片器 id={slicer_id} 不存在")))?;
+    s.caption = caption.filter(|c| !c.is_empty());
+    Ok(())
+}
+
+pub fn slicer_set_style(
+    workbook: &mut Workbook, sheet_idx: usize, slicer_id: u64, style: Option<String>,
+) -> Result<(), BridgeError> {
+    let meta = slicer_meta_mut(workbook, sheet_idx)?;
+    let s = meta.slicers.iter_mut().find(|s| s.id == slicer_id)
+        .ok_or_else(|| BridgeError::Other(format!("切片器 id={slicer_id} 不存在")))?;
+    s.style = style.filter(|c| !c.is_empty());
+    Ok(())
+}
+
+/// 某列的去重候选值,字符串化口径与透视表筛选比较一致(anyvalue_to_display_string);Null 跳过。
+fn unique_display_values(df: &DataFrame, field: &str) -> Result<Vec<String>, BridgeError> {
+    let col = df.column(field).map_err(|e| BridgeError::Other(format!("列不存在: {e}")))?;
+    let series = col.as_materialized_series();
+    let unique = series.unique().map_err(BridgeError::Polars)?;
+    let mut out: Vec<String> = Vec::with_capacity(unique.len());
+    for i in 0..unique.len() {
+        let av = unique.get(i).unwrap_or(AnyValue::Null);
+        if matches!(av, AnyValue::Null) { continue; }
+        let t = anyvalue_to_display_string(&av);
+        if !out.contains(&t) { out.push(t); }
+    }
+    Ok(out)
+}
+
+/// 切片器:候选项 + 选中状态,JSON [{"value":..,"selected":bool}]。
+/// 选中集读 field_filters(页字段回退 selected_values);空 = 全选。
+pub fn slicer_items_json(workbook: &Workbook, sheet_idx: usize, slicer_id: u64) -> Result<String, BridgeError> {
+    let meta = workbook.sheets.get(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?
+        .pivot.as_ref()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let sl = meta.slicers.iter().find(|s| s.id == slicer_id)
+        .ok_or_else(|| BridgeError::Other(format!("切片器 id={slicer_id} 不存在")))?;
+    let src = workbook.sheets.iter().find(|s| s.name == meta.source_sheet)
+        .ok_or_else(|| BridgeError::Other(format!("数据源 sheet 未找到: {}", meta.source_sheet)))?;
+    let df = sheet_to_dataframe(src)?;
+    let mut uniq: Vec<String> = unique_display_values(&df, &sl.field)?;
+    // polars unique() 不保证顺序:全部可解析为数字则按数值序,否则字典序,保证每次调用顺序稳定
+    if uniq.iter().all(|t| t.parse::<f64>().is_ok()) {
+        uniq.sort_by(|x, y| x.parse::<f64>().unwrap().partial_cmp(&y.parse::<f64>().unwrap()).unwrap_or(std::cmp::Ordering::Equal));
+    } else {
+        uniq.sort();
+    }
+    let sel: Vec<String> = match meta.field_filters.get(&sl.field) {
+        Some(v) => v.clone(),
+        None => meta.filter_fields.iter().find(|f| f.name == sl.field)
+            .map(|f| f.selected_values.clone()).unwrap_or_default(),
+    };
+    let items: Vec<serde_json::Value> = uniq.into_iter().map(|v| {
+        let on = sel.is_empty() || sel.contains(&v);
+        serde_json::json!({ "value": v, "selected": on })
+    }).collect();
+    Ok(serde_json::Value::Array(items).to_string())
+}
+
+/// 切片器:设置选中集。values 为空 = 清除筛选(全选)。
+/// 薄包装 pivot_set_filter_in_place,筛选状态仍只在 field_filters。
+pub fn slicer_set_selection(
+    workbook: &mut Workbook, sheet_idx: usize, slicer_id: u64, values: Vec<String>,
+) -> Result<(), BridgeError> {
+    let field = {
+        let meta = slicer_meta_mut(workbook, sheet_idx)?;
+        meta.slicers.iter().find(|s| s.id == slicer_id)
+            .map(|s| s.field.clone())
+            .ok_or_else(|| BridgeError::Other(format!("切片器 id={slicer_id} 不存在")))?
+    };
+    pivot_set_filter_in_place(workbook, sheet_idx, &field, values)
+}
+
 /// v337：就地开关透视表的总计并刷新。
 /// bottom_row = 最下面一行总计（meta.row_grand_totals）；
 /// right_col = 最右边一列总计（meta.col_grand_totals）。失败时 meta 回滚。
@@ -1515,6 +1961,52 @@ pub fn pivot_set_grand_totals_in_place(
     let old = meta.clone();
     meta.row_grand_totals = bottom_row;
     meta.col_grand_totals = right_col;
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// v334 ROOT-142b：就地设置值字段展开方向(true=值字段在行方向)并刷新。失败时 meta 回滚。
+pub fn pivot_set_data_on_rows_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    on: bool,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    meta.data_on_rows = on;
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// v342:就地设置"被折叠截断掉的表头层数"并刷新。失败时 meta 回滚。
+pub fn pivot_set_header_layers_extra_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    extra: u32,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    meta.header_layers_extra = extra;
     if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
         workbook.sheets[sheet_idx].pivot = Some(old);
         return Err(e);
@@ -1548,6 +2040,29 @@ pub fn pivot_set_subtotals_in_place(
     Ok(())
 }
 
+/// v351: 就地设置行字段逐层小计关闭掩码并刷新。失败时 meta 回滚。
+pub fn pivot_set_row_subtotal_mask_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    mask: u64,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    meta.row_subtotal_off_mask = mask;
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// 数据区起始列(相对 base_col):紧凑模式行字段只占 1 列,大纲/表格每个行字段一列。
 pub fn pivot_data_col_start(mode: &roe_model::calc::PivotLayoutMode, n_row_fields: usize) -> u32 {
     match mode {
@@ -1572,6 +2087,64 @@ pub fn pivot_set_layout_in_place(
         .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
     let old = meta.clone();
     meta.layout_mode = mode;
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// v360: 就地切换某个列字段的收起/展开并刷新。field 须在完整列字段里;只改该字段,其他字段状态不变。失败时 meta 回滚。
+pub fn pivot_toggle_collapse_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    field: &str,
+    collapsed: bool,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    let full: Vec<String> = if meta.col_fields_full.is_empty() { meta.col_field_names.clone() } else { meta.col_fields_full.clone() };
+    if !full.iter().any(|c| c == field) {
+        return Err(BridgeError::Other(format!("列字段 {field} 不存在,无法切换收起状态")));
+    }
+    let fidx = full.iter().position(|c| c == field).unwrap_or(0);
+    meta.node_state.retain(|(c, p, _)| !(*c && p.len() == fidx + 1));
+    meta.col_fields_full = full;
+    if collapsed {
+        if !meta.collapsed_fields.iter().any(|c| c == field) { meta.collapsed_fields.push(field.to_string()); }
+    } else {
+        meta.collapsed_fields.retain(|c| c != field);
+    }
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 就地设置"重复所有项目标签"并刷新。仅大纲形式下生效(紧凑形式不重复)。失败时 meta 回滚。
+pub fn pivot_set_repeat_labels_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    on: bool,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    meta.repeat_labels = on;
     if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
         workbook.sheets[sheet_idx].pivot = Some(old);
         return Err(e);
@@ -2731,6 +3304,46 @@ mod tests {
     }
 
     #[test]
+    fn test_pivot_set_repeat_labels_in_place_toggle() {
+        use roe_model::calc::PivotLayoutMode as M;
+        let mut wb = build_3level_pivot("sum");
+        let idx = wb.sheets.len() - 1;
+        let rl_key = |wb: &Workbook| {
+            pivot_config_value(wb, idx).unwrap()["repeat_labels"].as_bool().unwrap()
+        };
+        // 数第一个行字段列里 "East" 出现的次数(物化后的真实单元格)
+        let east_count = |wb: &Workbook| -> usize {
+            let sh = &wb.sheets[idx];
+            let m = sh.pivot.as_ref().unwrap();
+            let (r1, _, r2, _) = m.cells_rect.expect("cells_rect 应已物化");
+            (r1..=r2)
+                .filter(|r| matches!(get_cell(&sh.cells, *r, m.base_col), CellValue::Text(t) if t == "East"))
+                .count()
+        };
+
+        assert!(!rl_key(&wb), "默认关闭");
+        let off = east_count(&wb);
+
+        pivot_set_repeat_labels_in_place(&mut wb, idx, true).unwrap();
+        assert!(rl_key(&wb));
+        let on = east_count(&wb);
+        assert!(on > off, "大纲下开启后 East 应补写到更多行: off={off} on={on}");
+
+        pivot_set_repeat_labels_in_place(&mut wb, idx, false).unwrap();
+        assert!(!rl_key(&wb));
+        assert_eq!(east_count(&wb), off, "关闭后恢复");
+
+        // 紧凑形式:开关可存,但渲染不变
+        pivot_set_layout_in_place(&mut wb, idx, M::Compact).unwrap();
+        let off_c = east_count(&wb);
+        pivot_set_repeat_labels_in_place(&mut wb, idx, true).unwrap();
+        assert_eq!(east_count(&wb), off_c, "紧凑形式下重复标签不生效");
+
+        // 越界
+        assert!(pivot_set_repeat_labels_in_place(&mut wb, 99, true).is_err());
+    }
+
+    #[test]
     fn test_pivot_set_subtotals_position_in_place_toggle() {
         use roe_model::calc::PivotLayoutMode as M;
         let mut wb = build_3level_pivot("sum");
@@ -2969,7 +3582,7 @@ mod tests {
         };
         let idx = pivot_sheet_into_workbook_v2_opt(
             &mut wb, 0, &cfg, "PColOff".into(), &[],
-            PivotOpts { row_subtotals: true, col_subtotals: false },
+            PivotOpts { row_subtotals: true, col_subtotals: false, row_sub_off_mask: 0 },
         ).unwrap();
         let meta = wb.sheets[idx].pivot.as_ref().unwrap();
         assert_eq!(count_subtotal_nodes(&meta.col_tree), 0, "关闭列小计后列树不应有小计节点");
@@ -2997,7 +3610,7 @@ mod tests {
         };
         let idx = pivot_sheet_into_workbook_v2_opt(
             &mut wb, 0, &cfg, "ColOff".into(), &[],
-            PivotOpts { row_subtotals: true, col_subtotals: false },
+            PivotOpts { row_subtotals: true, col_subtotals: false, row_sub_off_mask: 0 },
         ).unwrap();
         let meta = wb.sheets[idx].pivot.as_ref().unwrap();
         assert!(meta.hide_col_subtotals && !meta.hide_row_subtotals);
@@ -3472,6 +4085,21 @@ mod tests {
     }
 
     #[test]
+    fn test_unique_display_values_matches_filter_caliber() {
+        // 数值列:整数值不带 ".0"(与筛选比较口径 anyvalue_to_display_string 一致),小数保留
+        let n = Series::new("n".into(), vec![10.0f64, 2.0, 1.0, 2.0, 3.5]);
+        let m = Series::new("m".into(), vec![Some(1.0f64), None, Some(2.0), Some(1.0), Some(2.0)]);
+        let s_col = Series::new("s".into(), vec!["b", "a", "c", "a", "10"]);
+        let df = DataFrame::new(5, vec![n.into(), m.into(), s_col.into()]).unwrap();
+        let mut a = unique_display_values(&df, "n").unwrap(); a.sort();
+        assert_eq!(a, vec!["1", "10", "2", "3.5"]);
+        let mut b = unique_display_values(&df, "m").unwrap(); b.sort();
+        assert_eq!(b, vec!["1", "2"], "Null 应被跳过");
+        let mut c = unique_display_values(&df, "s").unwrap(); c.sort();
+        assert_eq!(c, vec!["10", "a", "b", "c"]);
+    }
+
+    #[test]
     fn test_pivot_v2_ex_sort_desc() {
         let mut wb = make_workbook();
         let cfg = PivotConfig {
@@ -3656,6 +4284,113 @@ mod tests {
         let m = wb.sheets[idx].pivot.as_ref().unwrap();
         assert!(m.field_filters.is_empty());
         assert_eq!(m.row_tree.children.len(), 2);
+    }
+
+    fn slicer_sel(wb: &Workbook, idx: usize, id: u64) -> std::collections::HashMap<String, bool> {
+        let j = slicer_items_json(wb, idx, id).unwrap();
+        let v: Vec<serde_json::Value> = serde_json::from_str(&j).unwrap();
+        v.iter()
+            .map(|o| (o["value"].as_str().unwrap().to_string(), o["selected"].as_bool().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn test_slicer_insert_list_and_reject_bad_field() {
+        let mut wb = make_workbook();
+        let idx = base_pivot(&mut wb);
+        let a = slicer_insert(&mut wb, idx, "Region", 10.0, 20.0, 100.0, 200.0).unwrap();
+        let b = slicer_insert(&mut wb, idx, "Product", 150.0, 20.0, 100.0, 200.0).unwrap();
+        assert_ne!(a, b);
+        assert!(slicer_insert(&mut wb, idx, "Sales", 0.0, 0.0, 1.0, 1.0).is_err(), "值字段不可建切片器");
+        assert!(slicer_insert(&mut wb, idx, "Nope", 0.0, 0.0, 1.0, 1.0).is_err());
+        assert!(slicer_insert(&mut wb, 0, "Region", 0.0, 0.0, 1.0, 1.0).is_err(), "非透视 sheet");
+        let v: Vec<serde_json::Value> = serde_json::from_str(&slicer_list_json(&wb, idx).unwrap()).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0]["field"], "Region");
+        assert_eq!(v[0]["x"].as_f64().unwrap(), 10.0);
+    }
+
+    #[test]
+    fn test_slicer_selection_filters_pivot_and_survives_refresh() {
+        let mut wb = make_workbook();
+        let idx = base_pivot(&mut wb);
+        let id = slicer_insert(&mut wb, idx, "Region", 10.0, 20.0, 100.0, 200.0).unwrap();
+        let all = slicer_sel(&wb, idx, id);
+        assert_eq!(all.len(), 2);
+        assert!(all.values().all(|&b| b), "默认全选");
+
+        slicer_set_selection(&mut wb, idx, id, vec!["East".into()]).unwrap();
+        let m = wb.sheets[idx].pivot.as_ref().unwrap();
+        let rows: Vec<String> = m.row_tree.children.iter().map(|c| c.value.clone()).collect();
+        assert_eq!(rows, vec!["East".to_string()]);
+        assert_eq!(m.slicers.len(), 1, "筛选刷新后切片器仍在");
+        assert_eq!(m.slicers[0].w, 100.0);
+        let sel = slicer_sel(&wb, idx, id);
+        assert_eq!(sel.get("East"), Some(&true));
+        assert_eq!(sel.get("West"), Some(&false));
+
+        slicer_set_selection(&mut wb, idx, id, vec![]).unwrap();
+        let m = wb.sheets[idx].pivot.as_ref().unwrap();
+        assert!(m.field_filters.is_empty());
+        assert_eq!(m.row_tree.children.len(), 2);
+        assert!(slicer_sel(&wb, idx, id).values().all(|&b| b));
+
+        refresh_pivot_in_place(&mut wb, idx).unwrap();
+        assert_eq!(wb.sheets[idx].pivot.as_ref().unwrap().slicers.len(), 1);
+    }
+
+    #[test]
+    fn test_slicer_delete_keeps_filter_and_ids_not_reused() {
+        let mut wb = make_workbook();
+        let idx = base_pivot(&mut wb);
+        let a = slicer_insert(&mut wb, idx, "Region", 0.0, 0.0, 10.0, 10.0).unwrap();
+        slicer_set_selection(&mut wb, idx, a, vec!["East".into()]).unwrap();
+        slicer_delete(&mut wb, idx, a).unwrap();
+        let m = wb.sheets[idx].pivot.as_ref().unwrap();
+        assert!(m.slicers.is_empty());
+        assert_eq!(m.field_filters.get("Region"), Some(&vec!["East".to_string()]), "删除切片器不动筛选");
+        assert!(slicer_delete(&mut wb, idx, a).is_err());
+        let b = slicer_insert(&mut wb, idx, "Region", 0.0, 0.0, 10.0, 10.0).unwrap();
+        assert!(b > a, "id 单调递增不复用");
+        assert!(slicer_sel(&wb, idx, b).get("West") == Some(&false), "新切片器读到已有筛选");
+    }
+
+    #[test]
+    fn test_slicer_set_rect_and_caption() {
+        let mut wb = make_workbook();
+        let idx = base_pivot(&mut wb);
+        let id = slicer_insert(&mut wb, idx, "Product", 0.0, 0.0, 10.0, 10.0).unwrap();
+        slicer_set_rect(&mut wb, idx, id, 1.0, 2.0, 3.0, 4.0).unwrap();
+        slicer_set_caption(&mut wb, idx, id, Some("产品".into())).unwrap();
+        let s = &wb.sheets[idx].pivot.as_ref().unwrap().slicers[0];
+        assert_eq!((s.x, s.y, s.w, s.h), (1.0, 2.0, 3.0, 4.0));
+        assert_eq!(s.caption.as_deref(), Some("产品"));
+        slicer_set_caption(&mut wb, idx, id, Some(String::new())).unwrap();
+        assert!(wb.sheets[idx].pivot.as_ref().unwrap().slicers[0].caption.is_none());
+        assert!(slicer_set_rect(&mut wb, idx, 999, 0.0, 0.0, 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn test_slicer_cleaned_when_field_leaves_pivot() {
+        let mut wb = make_workbook();
+        let idx = base_pivot(&mut wb);
+        slicer_insert(&mut wb, idx, "Region", 0.0, 0.0, 10.0, 10.0).unwrap();
+        slicer_insert(&mut wb, idx, "Product", 20.0, 0.0, 10.0, 10.0).unwrap();
+        set_pivot_config_in_place(
+            &mut wb, idx, vec!["Region".into()], vec![], vec!["Sales".into()], vec![],
+        ).unwrap();
+        let m = wb.sheets[idx].pivot.as_ref().unwrap();
+        let fields: Vec<&str> = m.slicers.iter().map(|s| s.field.as_str()).collect();
+        assert_eq!(fields, vec!["Region"], "移出透视表的字段,其切片器一并清理");
+    }
+
+    #[test]
+    fn test_slicer_def_deserializes_legacy_json() {
+        let d: roe_model::calc::SlicerDef =
+            serde_json::from_str(r#"{"id":1,"field":"Region","x":0,"y":0,"w":10,"h":10}"#).unwrap();
+        assert!(d.caption.is_none() && d.style.is_none());
+        let m = roe_model::calc::PivotMeta::default();
+        assert!(m.slicers.is_empty() && m.next_slicer_id == 0);
     }
 
     #[test]
@@ -4296,4 +5031,183 @@ mod layout_mode_tests {
     fn default_is_outline() {
         assert_eq!(M::default(), M::Outline);
     }
+}
+
+#[cfg(test)]
+mod parquet_tests {
+    use super::*;
+    use polars::prelude::{Column, DataFrame};
+
+    fn tdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("roe_pqtest_{}_{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 自写 parquet 夹具:id 列 i64,code 列字符串(含前导零)。
+    fn write_pq(path: &std::path::Path, ids: &[i64], codes: &[&str]) {
+        let mut df = DataFrame::new(
+            ids.len(),
+            vec![Column::new("id".into(), ids), Column::new("code".into(), codes)],
+        )
+        .unwrap();
+        let f = std::fs::File::create(path).unwrap();
+        polars::io::parquet::write::ParquetWriter::new(f).finish(&mut df).unwrap();
+    }
+
+    fn collect_ids(lf: LazyFrame) -> Vec<i64> {
+        let df = lf.collect().unwrap();
+        df.column("id").unwrap().i64().unwrap().into_no_null_iter().collect()
+    }
+
+    #[test]
+    fn scan_parquet_file_reads_rows_cols_and_keeps_leading_zero() {
+        let d = tdir("file");
+        let p = d.join("a.parquet");
+        write_pq(&p, &[1, 2, 3], &["00123", "b", "c"]);
+        let lf = scan_parquet_file(p.to_str().unwrap()).unwrap();
+        let df = lf.collect().unwrap();
+        assert_eq!(df.height(), 3);
+        let names: Vec<String> = df.get_column_names().iter().map(|n| n.to_string()).collect();
+        assert_eq!(names, vec!["id", "code"]);
+        let code = df.column("code").unwrap().str().unwrap();
+        assert_eq!(code.get(0), Some("00123"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scan_parquet_dir_single_file_path() {
+        let d = tdir("single");
+        let p = d.join("a.parquet");
+        write_pq(&p, &[7, 8], &["x", "y"]);
+        let lf = scan_parquet_dir(p.to_str().unwrap()).unwrap();
+        assert_eq!(collect_ids(lf), vec![7, 8]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scan_parquet_dir_skips_hidden_sorts_and_concats() {
+        let d = tdir("dir");
+        write_pq(&d.join("part-1.parquet"), &[3, 4], &["c", "d"]);
+        write_pq(&d.join("part-0.parquet"), &[1, 2], &["a", "b"]);
+        std::fs::write(d.join("_SUCCESS"), b"").unwrap();
+        std::fs::write(d.join(".part-0.parquet.crc"), b"junk").unwrap();
+        let lf = scan_parquet_dir(d.to_str().unwrap()).unwrap();
+        assert_eq!(collect_ids(lf), vec![1, 2, 3, 4], "应按文件名排序且跳过 _/. 开头文件");
+        // file: 前缀同样可用
+        let lf2 = scan_parquet_dir(&format!("file:{}", d.to_str().unwrap())).unwrap();
+        assert_eq!(collect_ids(lf2).len(), 4);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scan_parquet_errors() {
+        assert!(scan_parquet_dir("/nonexistent_roe_pq_dir_xyz").is_err());
+        assert!(scan_parquet_dir("hdfs://nn/warehouse/t").is_err());
+        let d = tdir("empty");
+        std::fs::write(d.join("_SUCCESS"), b"").unwrap();
+        assert!(scan_parquet_dir(d.to_str().unwrap()).is_err(), "无数据文件的目录应报错");
+        assert!(scan_parquet_file(d.join("none.parquet").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod blank_sort_last_tests {
+    use super::*;
+
+    fn df_text(vals: &[Option<&str>]) -> DataFrame {
+        let s = Series::new("f".into(), vals.iter().map(|v| v.map(|x| x.to_string())).collect::<Vec<Option<String>>>());
+        DataFrame::new(vals.len(), vec![s.into()]).unwrap()
+    }
+    fn df_num(vals: &[Option<f64>]) -> DataFrame {
+        let s = Series::new("f".into(), vals.to_vec());
+        DataFrame::new(vals.len(), vec![s.into()]).unwrap()
+    }
+
+    #[test]
+    fn text_blank_sorted_last() {
+        let df = df_text(&[Some("maciej"), Some("bartosz"), None, Some("kosiorek"), Some("grzegorz")]);
+        let v = pivot_v2_unique_sorted(&df, "f").unwrap();
+        assert_eq!(v, vec!["bartosz", "grzegorz", "kosiorek", "maciej", ""]);
+    }
+
+    #[test]
+    fn number_blank_sorted_last() {
+        let df = df_num(&[Some(3.0), None, Some(1.0), Some(2.0)]);
+        let v = pivot_v2_unique_sorted(&df, "f").unwrap();
+        assert_eq!(v.last().map(|s| s.as_str()), Some(""));
+        assert_eq!(v.len(), 4);
+    }
+
+    #[test]
+    fn text_blank_last_when_descending() {
+        let df = df_text(&[Some("a"), None, Some("c"), Some("b")]);
+        let paths = pivot_v2_cartesian_paths_sorted(&df, &["f".to_string()], &[("f".to_string(), false)]).unwrap();
+        let flat: Vec<String> = paths.into_iter().map(|p| p[0].clone()).collect();
+        assert_eq!(flat, vec!["c", "b", "a", ""]);
+    }
+}
+
+
+/// v362: 节点级切换列方向节点的收起/展开。path=外→内标签(长度 < 完整列字段数)。
+/// 先备份 meta,刷新失败回滚。
+pub fn pivot_toggle_collapse_node_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    path: &[String],
+    collapsed: bool,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    let full: Vec<String> = if meta.col_fields_full.is_empty() { meta.col_field_names.clone() } else { meta.col_fields_full.clone() };
+    if path.is_empty() || path.len() >= full.len() {
+        return Err(BridgeError::Other(format!("节点路径长度 {} 无效(需 1..{})", path.len(), full.len().saturating_sub(1))));
+    }
+    meta.col_fields_full = full;
+    meta.node_state.retain(|(c, p, _)| !(*c && p.as_slice() == path));
+    meta.node_state.push((true, path.to_vec(), collapsed));
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
+}
+
+
+/// v363 D7a: 切换透视表某个行节点的收起/展开并就地刷新。path 为行节点路径(外→内,长度 1..行字段数-1)。失败回滚。
+pub fn pivot_toggle_collapse_row_node_in_place(
+    workbook: &mut Workbook,
+    sheet_idx: usize,
+    path: &[String],
+    collapsed: bool,
+) -> Result<(), BridgeError> {
+    let sheet = workbook
+        .sheets
+        .get_mut(sheet_idx)
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 越界")))?;
+    let meta = sheet
+        .pivot
+        .as_mut()
+        .ok_or_else(|| BridgeError::Other(format!("sheet_idx={sheet_idx} 无透视表元数据")))?;
+    let old = meta.clone();
+    let n = meta.row_field_names.len();
+    if path.is_empty() || path.len() >= n {
+        return Err(BridgeError::Other(format!("行节点路径长度 {} 无效(需 1..{})", path.len(), n.saturating_sub(1))));
+    }
+    meta.node_state.retain(|(c, p, _)| !(!*c && p.as_slice() == path));
+    meta.node_state.push((false, path.to_vec(), collapsed));
+    if let Err(e) = refresh_pivot_in_place(workbook, sheet_idx) {
+        workbook.sheets[sheet_idx].pivot = Some(old);
+        return Err(e);
+    }
+    Ok(())
 }

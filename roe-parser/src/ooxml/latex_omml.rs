@@ -646,6 +646,15 @@ pub fn latex_to_omml(latex: &str) -> String {
     format!("<m:oMath>{body}</m:oMath>")
 }
 
+/// pptx 风格:m:r 内字符属性用 DrawingML 的 a:rPr(PowerPoint 的 a14:m 里就是这样写),
+/// 而 docx 用 w:rPr。三处字面量相同,整串替换即可。
+pub fn latex_to_omml_pptx(latex: &str) -> String {
+    latex_to_omml(latex).replace(
+        r#"<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr>"#,
+        r#"<a:rPr><a:latin typeface="Cambria Math"/></a:rPr>"#,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::latex_to_omml;

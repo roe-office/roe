@@ -633,6 +633,34 @@ impl<'a> FunctionProvider for SheetResolver<'a> {
 impl<'a> formualizer_eval::traits::Resolver for SheetResolver<'a> {}
 
 impl<'a> EvaluationContext for SheetResolver<'a> {
+    /// v334 ROOT-130(tdf162093): FORMULATEXT 等函数先调 inspect_reference
+    /// 取被引用格信息,trait 默认返回 Ok(None) 会直接 #N/A。这里只处理
+    /// 单格与区域(取左上角格),其余引用类型保持 None。坐标口径:引用里
+    /// 的 row/col 是 1-based,CellRef::new_absolute 也是 1-based,与
+    /// formula_text_at_cell 一致;sheet_id 在本适配层被忽略,传 0 占位。
+    fn inspect_reference(
+        &self,
+        reference: &formualizer_parse::parser::ReferenceType,
+        _current_sheet: &str,
+    ) -> Result<Option<formualizer_eval::traits::ReferenceInfo>, ExcelError> {
+        use formualizer_parse::parser::ReferenceType as RT;
+        let (row, col) = match reference {
+            RT::Cell { row, col, .. } => (*row, *col),
+            RT::Range { start_row, start_col, .. } => {
+                (start_row.unwrap_or(1), start_col.unwrap_or(1))
+            }
+            _ => return Ok(None),
+        };
+        if row == 0 || col == 0 {
+            return Ok(None);
+        }
+        Ok(Some(formualizer_eval::traits::ReferenceInfo {
+            first_sheet_index: None,
+            sheet_count: Some(1),
+            first_cell: Some(formualizer_eval::reference::CellRef::new_absolute(0, row, col)),
+        }))
+    }
+
     /// v166/v167 方案：ROE_SUBTOTAL 跳过嵌套小计行所需的公式文本自省能力。
     /// 对齐 LOK ScFormulaCell::IsSubTotal() 的思路——不维护独立的行级标记
     /// （is_summary_row 数组，v164 设计已作废），而是让 SUBTOTAL 求值时
@@ -937,6 +965,15 @@ impl<'a> EvaluationContext for SheetResolver<'a> {
     }
 }
 
+/// 公式顶层结果的转换:引用空单元格得到的 Empty 落成 0(对齐 Excel,如 =L3 而 L3 为空)。
+/// 模型里 cached 为 Empty 表示"未求值",不落成 0 会让显示退回公式原文。
+fn formula_result_to_cell_value(v: LiteralValue) -> CellValue {
+    match v {
+        LiteralValue::Empty => CellValue::Number(0.0),
+        other => literal_to_cell_value(other),
+    }
+}
+
 fn literal_to_cell_value(v: LiteralValue) -> CellValue {
     match v {
         LiteralValue::Empty | LiteralValue::Pending => CellValue::Empty,
@@ -1011,6 +1048,64 @@ fn lookup_name_ci<'m, V>(
     map.iter()
         .find(|(k, _)| k.to_lowercase() == key)
         .map(|(_, v)| v)
+}
+
+/// v353: Excel 允许 `H2:INDIRECT(...)`(冒号右侧是 INDIRECT 返回的引用)。formualizer 的分词器会把
+/// `H2:INDIRECT(` 整个当成函数名导致 #NAME?。这里改写成等价的 `INDIRECT("H2:"&(...))`。
+/// 仅处理 单元格引用 + ':' + INDIRECT( ;参数按括号深度/字符串状态找结尾;其余原样。
+fn rewrite_ref_colon_indirect(f: &str) -> String {
+    let chars: Vec<char> = f.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(f.len() + 16);
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < n {
+        let c = chars[i];
+        if c == '"' { in_str = !in_str; out.push(c); i += 1; continue; }
+        if in_str { out.push(c); i += 1; continue; }
+        // 在非字符串处找 "<引用>:INDIRECT("
+        let up: String = chars[i..n.min(i + 10)].iter().collect::<String>().to_uppercase();
+        if c == ':' && up.starts_with(":INDIRECT(") {
+            // 回溯取左侧引用(字母/数字/$)
+            let mut k = out.len();
+            let ob: Vec<char> = out.chars().collect();
+            let mut m = ob.len();
+            while m > 0 && (ob[m - 1].is_ascii_alphanumeric() || ob[m - 1] == '$') { m -= 1; }
+            let left: String = ob[m..].iter().collect();
+            let looks_ref = !left.is_empty()
+                && left.chars().any(|x| x.is_ascii_digit())
+                && left.chars().any(|x| x.is_ascii_alphabetic());
+            if looks_ref {
+                // 找 INDIRECT( 的配对右括号
+                let open = i + 9; // ':INDIRECT' 共 9 字符,下一个是 '('
+                let mut depth = 0i32;
+                let mut j = open;
+                let mut s_in = false;
+                let mut end = None;
+                while j < n {
+                    let d = chars[j];
+                    if d == '"' { s_in = !s_in; }
+                    else if !s_in {
+                        if d == '(' { depth += 1; }
+                        else if d == ')' { depth -= 1; if depth == 0 { end = Some(j); break; } }
+                    }
+                    j += 1;
+                }
+                if let Some(e) = end {
+                    let inner: String = chars[open + 1..e].iter().collect();
+                    let head: String = ob[..m].iter().collect();
+                    let _ = k; k = 0; let _ = k;
+                    out = head;
+                    out.push_str(&format!("INDIRECT(\"{}:\"&({}))", left, inner));
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn find_unresolvable_named_range(
@@ -1412,6 +1507,71 @@ fn strip_odf_function_namespace_prefixes(formula: &str) -> String {
     result
 }
 
+/// ROOT-103 (v329): 数组常量里的空元素（如 `{1,,3}`）补成 0。
+/// formualizer-parse 对空元素直接报解析错误（适配层映射成 #NAME?），
+/// 而 Excel/LibreOffice 导出的文件里存在这种写法，缓存值把空元素当 0。
+/// 只处理花括号内、字符串（双引号）与单引号（sheet 名）之外的分隔符；`{}` 不动。
+pub(crate) fn fill_empty_array_elements(f: &str) -> String {
+    if !f.contains('{') {
+        return f.to_string();
+    }
+    let mut out = String::with_capacity(f.len() + 4);
+    let (mut in_dq, mut in_sq) = (false, false);
+    let mut depth: u32 = 0;
+    let mut prev: Option<char> = None;
+    for ch in f.chars() {
+        if in_dq {
+            out.push(ch);
+            if ch == '"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            out.push(ch);
+            if ch == '\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_dq = true;
+                prev = Some(ch);
+            }
+            '\'' => {
+                in_sq = true;
+                prev = Some(ch);
+            }
+            '{' => {
+                depth += 1;
+                prev = Some(ch);
+            }
+            '}' => {
+                if depth > 0 {
+                    if matches!(prev, Some(',') | Some(';')) {
+                        out.push('0');
+                    }
+                    depth -= 1;
+                }
+                prev = Some(ch);
+            }
+            ',' | ';' => {
+                if depth > 0 && matches!(prev, Some('{') | Some(',') | Some(';')) {
+                    out.push('0');
+                }
+                prev = Some(ch);
+            }
+            c if c.is_whitespace() => {}
+            _ => {
+                prev = Some(ch);
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn eval_formula_with_deps_with_resolver_and_cell(
     resolver: SheetResolver<'_>,
     formula: &str,
@@ -1450,11 +1610,80 @@ pub fn eval_formula_with_deps_with_resolver_and_cell(
         roe_model::calc::FormulaDialectSource::OpenFormula => formualizer_parse::FormulaDialect::OpenFormula,
         roe_model::calc::FormulaDialectSource::Excel => formualizer_parse::FormulaDialect::Excel,
     };
+    let normalized = if matches!(dialect, formualizer_parse::FormulaDialect::Excel) {
+        let normalized = rewrite_ref_colon_indirect(&normalized);
+        fill_empty_array_elements(&normalized)
+    } else {
+        normalized
+    };
     let ast = match formualizer_parse::parse_with_dialect(&normalized, dialect) {
         Ok(ast) => ast,
         Err(_) => return (CellValue::Error(CellError::Name), Vec::new()),
     };
     eval_ast_with_resolver_and_cell(resolver, &ast, current_cell, None)
+}
+
+/// tdf136364 (v329): 聚合函数的参数是括号联合 `(a,b,c)` 时,Excel 等价于
+/// 多个参数。formualizer 把它解析成嵌套 BinaryOp{","} 且求值得 #VALUE!。
+/// 仅对白名单聚合函数、仅对参数最外层的 "," 联合做拍平;INDEX/AREAS/RANK
+/// 等把联合当整体的函数不动。
+fn is_union_flatten_fn(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "SUM" | "COUNT" | "COUNTA" | "MAX" | "MIN" | "AVERAGE" | "PRODUCT" | "MEDIAN"
+    )
+}
+
+fn collect_union_leaves(
+    node: formualizer_parse::parser::ASTNode,
+    out: &mut Vec<formualizer_parse::parser::ASTNode>,
+) {
+    use formualizer_parse::parser::ASTNodeType;
+    let is_union = matches!(&node.node_type, ASTNodeType::BinaryOp { op, .. } if op == ",");
+    if is_union {
+        if let ASTNodeType::BinaryOp { left, right, .. } = node.node_type {
+            collect_union_leaves(*left, out);
+            collect_union_leaves(*right, out);
+        }
+    } else {
+        out.push(node);
+    }
+}
+
+pub(crate) fn flatten_union_args(node: &mut formualizer_parse::parser::ASTNode) {
+    use formualizer_parse::parser::{ASTNode, ASTNodeType};
+    match &mut node.node_type {
+        ASTNodeType::Function { name, args } => {
+            for a in args.iter_mut() {
+                flatten_union_args(a);
+            }
+            if is_union_flatten_fn(name) {
+                let old: Vec<ASTNode> = std::mem::take(args);
+                for a in old {
+                    collect_union_leaves(a, args);
+                }
+            }
+        }
+        ASTNodeType::UnaryOp { expr, .. } => flatten_union_args(expr),
+        ASTNodeType::BinaryOp { left, right, .. } => {
+            flatten_union_args(left);
+            flatten_union_args(right);
+        }
+        ASTNodeType::Call { callee, args } => {
+            flatten_union_args(callee);
+            for a in args.iter_mut() {
+                flatten_union_args(a);
+            }
+        }
+        ASTNodeType::Array(rows) => {
+            for r in rows.iter_mut() {
+                for a in r.iter_mut() {
+                    flatten_union_args(a);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// ROOT-078 (eval_hook架构)：`eval_formula_with_deps_with_resolver_and_cell`
@@ -1477,6 +1706,7 @@ pub fn eval_ast_with_resolver_and_cell(
 ) -> (CellValue, Vec<(String, u32, u32)>) {
     ensure_builtins_loaded();
     let mut ast = ast.clone();
+    flatten_union_args(&mut ast);
     // ROOT-011: [@col] / Table1[[#This Row],[col]] 结构化引用改写为具体 Cell 引用。
     // 必须在 current_cell 已知时才能定位"当前行"，没有 current_cell（如独立单元测试
     // 场景直接调用 eval_formula_with_deps）时跳过，维持原有行为不变。
@@ -1528,18 +1758,129 @@ pub fn eval_ast_with_resolver_and_cell(
     if find_unresolvable_named_range(&ast, resolver.workbook).is_some() {
         return (CellValue::Error(CellError::Name), Vec::new());
     }
+    // v328 ROOT-123: 顶层命名区域 / INDIRECT(命名文本) 的隐式交集
+    if let Some(cur) = current_cell {
+        let name_opt: Option<String> = match &ast.node_type {
+            formualizer_parse::parser::ASTNodeType::Reference {
+                reference: formualizer_parse::parser::ReferenceType::NamedRange(n),
+                ..
+            } => Some(n.clone()),
+            formualizer_parse::parser::ASTNodeType::Function { name, args }
+                if name.eq_ignore_ascii_case("INDIRECT") && args.len() == 1 =>
+            {
+                match interpreter.evaluate_ast(&args[0]) {
+                    Ok(formualizer_eval::traits::CalcValue::Scalar(LiteralValue::Text(t)))
+                    | Ok(formualizer_eval::traits::CalcValue::AnnotatedScalar(LiteralValue::Text(t), _)) => {
+                        Some(t.trim().to_string())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(n) = name_opt {
+            let mut range_owned: Option<roe_model::calc::CellRange> =
+                lookup_name_ci(&resolver.workbook.named_ranges, &n).cloned();
+            if range_owned.is_none() {
+                if let Some(ft) = lookup_name_ci(&resolver.workbook.named_formulas, &n) {
+                    range_owned = table_column_range(resolver.workbook, ft);
+                }
+            }
+            if let Some(range) = range_owned.as_ref() {
+                if let Some(v) = implicit_intersect_named_range(&resolver, range, cur) {
+                    let deps = resolver.take_access_log();
+                    return (v, deps);
+                }
+            }
+        }
+    }
     let value = match interpreter.evaluate_ast(&ast) {
         // AnnotatedScalar 的第二个字段是 eval 内部的数字格式标注,roe 自管格式,丢弃
         Ok(formualizer_eval::traits::CalcValue::Scalar(v))
-        | Ok(formualizer_eval::traits::CalcValue::AnnotatedScalar(v, _)) => literal_to_cell_value(v),
+        | Ok(formualizer_eval::traits::CalcValue::AnnotatedScalar(v, _)) => formula_result_to_cell_value(v),
         Ok(formualizer_eval::traits::CalcValue::Range(rv)) => {
-            literal_to_cell_value(rv.get_cell(0, 0))
+            formula_result_to_cell_value(rv.get_cell(0, 0))
         }
         Ok(formualizer_eval::traits::CalcValue::Callable(_)) => CellValue::Error(CellError::Value),
         Err(e) => CellValue::Error(excel_error_kind_to_cell_error(e.kind)),
     };
     let deps = resolver.take_access_log();
     (value, deps)
+}
+
+/// v328 ROOT-123b: 解析 `表名[列名]` 形式的定义名文本,返回该列数据区(不含表头/汇总行)的真实区域。
+/// 只支持最简单写法;含 '#'、逗号、嵌套方括号等一律返回 None。
+fn table_column_range(workbook: &Workbook, text: &str) -> Option<roe_model::calc::CellRange> {
+    let t = text.trim().trim_start_matches('=');
+    let open = t.find('[')?;
+    if !t.ends_with(']') {
+        return None;
+    }
+    let tname = &t[..open];
+    let col = &t[open + 1..t.len() - 1];
+    if tname.is_empty() || col.is_empty() || col.contains(['[', ']', '#', ',']) {
+        return None;
+    }
+    for sh in &workbook.sheets {
+        for tb in &sh.tables {
+            if tb.name.eq_ignore_ascii_case(tname) {
+                let off = tb.columns.iter().position(|c| c.eq_ignore_ascii_case(col))? as u32;
+                let sr = tb.range.start.0 + if tb.has_header { 1 } else { 0 };
+                let er = tb.range.end.0.checked_sub(if tb.has_totals { 1 } else { 0 })?;
+                if er < sr {
+                    return None;
+                }
+                let c = tb.range.start.1 + off;
+                return Some(roe_model::calc::CellRange {
+                    sheet: sh.name.clone(),
+                    start: (sr, c),
+                    end: (er, c),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// v328 ROOT-123: 顶层为命名区域(或 INDIRECT(命名文本))的单格公式做隐式交集。
+/// 区域 1 格返回 None(走原路径);单列按行、单行按列、多行多列按行列取交点,落在区域外 #VALUE!。
+fn implicit_intersect_named_range(
+    resolver: &SheetResolver<'_>,
+    range: &roe_model::calc::CellRange,
+    cur: (u32, u32),
+) -> Option<CellValue> {
+    let (sr, sc) = range.start;
+    let (er, ec) = range.end;
+    if sr == er && sc == ec {
+        return None;
+    }
+    let rows = er - sr + 1;
+    let cols = ec - sc + 1;
+    let (r, c) = if cols == 1 {
+        if cur.0 < sr || cur.0 > er {
+            return Some(CellValue::Error(CellError::Value));
+        }
+        (cur.0, sc)
+    } else if rows == 1 {
+        if cur.1 < sc || cur.1 > ec {
+            return Some(CellValue::Error(CellError::Value));
+        }
+        (sr, cur.1)
+    } else {
+        if cur.0 < sr || cur.0 > er || cur.1 < sc || cur.1 > ec {
+            return Some(CellValue::Error(CellError::Value));
+        }
+        (cur.0, cur.1)
+    };
+    let sh = resolver.find_sheet(Some(range.sheet.as_str()))?;
+    let v = sh.cells.get(r, c);
+    resolver
+        .access_log
+        .write()
+        .expect("access_log lock poisoned")
+        .push((sh.name.clone(), r, c));
+    let lit = resolver.literal_for_cell(&sh.name, r, c, &v);
+    Some(formula_result_to_cell_value(lit))
 }
 
 /// 求值（不关心依赖）。内部委托给 eval_formula_with_deps 并丢弃依赖列表，
@@ -1587,6 +1928,21 @@ fn ensure_roe_subtotal_registered() {
         formualizer_eval::function_registry::register_function(std::sync::Arc::new(
             RoeAggregateFn,
         ));
+        for (name, is_and) in [("AND", true), ("OR", false)] {
+            formualizer_eval::function_registry::register_function(std::sync::Arc::new(
+                RoeLogicalFn { name, is_and },
+            ));
+        }
+        for (name, is_workday) in [("WORKDAY.INTL", true), ("NETWORKDAYS.INTL", false)] {
+            formualizer_eval::function_registry::register_function(std::sync::Arc::new(
+                RoeIntlDayFn { name, is_workday },
+            ));
+        }
+        for (name, kind) in [("CEILING", 0u8), ("CEILING.MATH", 1), ("FLOOR", 2), ("FLOOR.MATH", 3)] {
+            formualizer_eval::function_registry::register_function(std::sync::Arc::new(
+                RoeRoundFn { name, kind },
+            ));
+        }
     });
 }
 
@@ -1731,6 +2087,390 @@ fn roe_agg_compute(
             }
         }
         _ => Err(ExcelErrorKind::Value),
+    }
+}
+
+// ===== v323: CEILING / CEILING.MATH / FLOOR / FLOOR.MATH 对齐 Excel(覆盖 formualizer 自带实现) =====
+// 自带实现的问题:significance=0 当 1、符号规则缺失、MATH 带 3 参数时参数表只声明 2 项导致 #VALUE!。
+fn roe_round_calc(kind: u8, a: &[f64]) -> Result<f64, ExcelErrorKind> {
+    let n = a[0];
+    let r = match kind {
+        // 0=CEILING 2=FLOOR(旧版:符号不匹配报 #NUM!,sig=0:CEILING 得 0、FLOOR 得 #DIV/0!)
+        0 | 2 => {
+            let sig = if a.len() > 1 { a[1] } else { 1.0 };
+            if sig == 0.0 {
+                return if kind == 0 { Ok(0.0) } else { Err(ExcelErrorKind::Div) };
+            }
+            if n == 0.0 {
+                return Ok(0.0);
+            }
+            if n > 0.0 && sig < 0.0 {
+                return Err(ExcelErrorKind::Num);
+            }
+            let q = n / sig;
+            (if kind == 0 { q.ceil() } else { q.floor() }) * sig
+        }
+        // 1=CEILING.MATH 3=FLOOR.MATH(sig 取绝对值,sig=0 得 0;mode 非 0 时负数方向相反)
+        _ => {
+            let sig = if a.len() > 1 { a[1].abs() } else { 1.0 };
+            if sig == 0.0 {
+                return Ok(0.0);
+            }
+            let mode_nz = a.len() > 2 && a[2] != 0.0;
+            let q = n / sig;
+            let up = if kind == 1 { n >= 0.0 || !mode_nz } else { n < 0.0 && mode_nz };
+            (if up { q.ceil() } else { q.floor() }) * sig
+        }
+    };
+    Ok(r + 0.0) // 把 -0.0 规整为 0.0
+}
+
+#[derive(Debug)]
+struct RoeRoundFn {
+    name: &'static str,
+    kind: u8,
+}
+
+impl Function for RoeRoundFn {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn variadic(&self) -> bool {
+        true
+    }
+
+    fn arg_schema(&self) -> &'static [formualizer_eval::args::ArgSchema] {
+        static SCHEMA: std::sync::LazyLock<Vec<formualizer_eval::args::ArgSchema>> =
+            std::sync::LazyLock::new(|| {
+                vec![
+                    formualizer_eval::args::ArgSchema::number_lenient_scalar(),
+                    formualizer_eval::args::ArgSchema::number_lenient_scalar(),
+                    formualizer_eval::args::ArgSchema::number_lenient_scalar(),
+                ]
+            });
+        &SCHEMA
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [formualizer_eval::traits::ArgumentHandle<'a, 'b>],
+        _ctx: &dyn formualizer_eval::traits::FunctionContext<'b>,
+    ) -> Result<formualizer_eval::traits::CalcValue<'b>, ExcelError> {
+        use formualizer_eval::traits::CalcValue;
+        let max_args = if self.kind == 1 || self.kind == 3 { 3 } else { 2 };
+        if args.is_empty() || args.len() > max_args {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                ExcelErrorKind::Value,
+            ))));
+        }
+        let mut nums: Vec<f64> = Vec::with_capacity(args.len());
+        for h in args {
+            match roe_agg_scalar(h) {
+                Ok(v) => nums.push(v),
+                Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            }
+        }
+        match roe_round_calc(self.kind, &nums) {
+            Ok(v) => Ok(CalcValue::Scalar(LiteralValue::Number(v))),
+            Err(k) => Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(k)))),
+        }
+    }
+}
+
+// ===== v324: WORKDAY.INTL / NETWORKDAYS.INTL,覆盖 formualizer 自带实现 =====
+// 自带实现把 ",," 留空的 weekend 参数(AST 为 Omitted)当成非法值报 #NUM!,
+// Excel 里留空等同默认周末(周六日)。显式写 0 或 "" 仍是 #NUM!。
+// 星期几按序列号计算(同第三方 weekday_index_from_serial),不依赖 chrono。
+fn roe_serial_weekday_mon0(system: formualizer_common::DateSystem, serial: i64) -> usize {
+    let w = match system {
+        formualizer_common::DateSystem::Excel1900 => serial.rem_euclid(7),
+        formualizer_common::DateSystem::Excel1904 => (serial + 1462).rem_euclid(7),
+    };
+    // w: 0=Sat 1=Sun 2=Mon ... 6=Fri  ->  Mon=0 .. Sun=6
+    ((w + 5) % 7) as usize
+}
+
+fn roe_weekend_mask_from_code(code: i64) -> Option<[bool; 7]> {
+    let m = |days: &[usize]| {
+        let mut a = [false; 7];
+        for &d in days {
+            a[d] = true;
+        }
+        a
+    };
+    match code {
+        1 => Some(m(&[5, 6])),
+        2 => Some(m(&[6, 0])),
+        3 => Some(m(&[0, 1])),
+        4 => Some(m(&[1, 2])),
+        5 => Some(m(&[2, 3])),
+        6 => Some(m(&[3, 4])),
+        7 => Some(m(&[4, 5])),
+        11 => Some(m(&[6])),
+        12 => Some(m(&[0])),
+        13 => Some(m(&[1])),
+        14 => Some(m(&[2])),
+        15 => Some(m(&[3])),
+        16 => Some(m(&[4])),
+        17 => Some(m(&[5])),
+        _ => None,
+    }
+}
+
+fn roe_weekend_mask_from_string(s: &str) -> Option<[bool; 7]> {
+    if s.len() != 7 {
+        return None;
+    }
+    let mut mask = [false; 7];
+    for (i, ch) in s.chars().enumerate() {
+        match ch {
+            '1' => mask[i] = true,
+            '0' => {}
+            _ => return None,
+        }
+    }
+    Some(mask)
+}
+
+const ROE_DEFAULT_WEEKEND: [bool; 7] = [false, false, false, false, false, true, true];
+
+/// Ok(Some)=掩码;Ok(None)=#NUM!;Err=其他错误
+fn roe_parse_weekend(
+    h: &formualizer_eval::traits::ArgumentHandle<'_, '_>,
+) -> Result<Option<[bool; 7]>, ExcelError> {
+    if h.is_omitted() {
+        return Ok(Some(ROE_DEFAULT_WEEKEND));
+    }
+    match h.value()?.into_literal() {
+        LiteralValue::Number(f) => Ok(roe_weekend_mask_from_code(f.trunc() as i64)),
+        LiteralValue::Int(i) => Ok(roe_weekend_mask_from_code(i)),
+        LiteralValue::Boolean(b) => Ok(if b { roe_weekend_mask_from_code(1) } else { None }),
+        LiteralValue::Text(t) => {
+            if t == "1111111" {
+                Err(ExcelError::new(ExcelErrorKind::Value))
+            } else {
+                Ok(roe_weekend_mask_from_string(&t))
+            }
+        }
+        LiteralValue::Empty => Ok(Some(ROE_DEFAULT_WEEKEND)),
+        LiteralValue::Error(e) => Err(e),
+        _ => Ok(None),
+    }
+}
+
+fn roe_collect_holidays(
+    args: &[formualizer_eval::traits::ArgumentHandle<'_, '_>],
+    start: usize,
+) -> std::collections::HashSet<i64> {
+    let mut set = std::collections::HashSet::new();
+    for h in args.iter().skip(start) {
+        if h.is_omitted() {
+            continue;
+        }
+        if let Ok(iter) = h.lazy_values_owned() {
+            for v in iter {
+                match v {
+                    LiteralValue::Number(f) => {
+                        set.insert(f.floor() as i64);
+                    }
+                    LiteralValue::Int(i) => {
+                        set.insert(i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    set
+}
+
+#[derive(Debug)]
+struct RoeIntlDayFn {
+    name: &'static str,
+    is_workday: bool,
+}
+
+impl Function for RoeIntlDayFn {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn min_args(&self) -> usize {
+        2
+    }
+
+    fn variadic(&self) -> bool {
+        true
+    }
+
+    fn arg_schema(&self) -> &'static [formualizer_eval::args::ArgSchema] {
+        static SCHEMA: std::sync::LazyLock<Vec<formualizer_eval::args::ArgSchema>> =
+            std::sync::LazyLock::new(|| {
+                vec![
+                    formualizer_eval::args::ArgSchema::number_lenient_scalar(),
+                    formualizer_eval::args::ArgSchema::number_lenient_scalar(),
+                    formualizer_eval::args::ArgSchema::any(),
+                    formualizer_eval::args::ArgSchema::any(),
+                ]
+            });
+        &SCHEMA
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [formualizer_eval::traits::ArgumentHandle<'a, 'b>],
+        ctx: &dyn formualizer_eval::traits::FunctionContext<'b>,
+    ) -> Result<formualizer_eval::traits::CalcValue<'b>, ExcelError> {
+        use formualizer_eval::traits::CalcValue;
+        let system = ctx.date_system();
+        let err = |k: ExcelErrorKind| {
+            Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(k))))
+        };
+        let first = match args[0].value()?.into_literal() {
+            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            v => match formualizer_eval::coercion::to_serial_lenient(&v, system) {
+                Ok(x) => x.floor() as i64,
+                Err(_) => return err(ExcelErrorKind::Value),
+            },
+        };
+        let second = match args[1].value()?.into_literal() {
+            LiteralValue::Error(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            v => {
+                if self.is_workday {
+                    match formualizer_eval::coercion::to_number_lenient(&v) {
+                        Ok(x) => x.trunc() as i64,
+                        Err(_) => return err(ExcelErrorKind::Value),
+                    }
+                } else {
+                    match formualizer_eval::coercion::to_serial_lenient(&v, system) {
+                        Ok(x) => x.floor() as i64,
+                        Err(_) => return err(ExcelErrorKind::Value),
+                    }
+                }
+            }
+        };
+        let mask = if args.len() > 2 {
+            match roe_parse_weekend(&args[2]) {
+                Ok(Some(m)) => m,
+                Ok(None) => return err(ExcelErrorKind::Num),
+                Err(e) => return Ok(CalcValue::Scalar(LiteralValue::Error(e))),
+            }
+        } else {
+            ROE_DEFAULT_WEEKEND
+        };
+        let holidays = roe_collect_holidays(args, 3);
+        let is_work = |serial: i64| {
+            !mask[roe_serial_weekday_mon0(system, serial)] && !holidays.contains(&serial)
+        };
+        if self.is_workday {
+            if second.abs() > 3_000_000 {
+                return err(ExcelErrorKind::Num);
+            }
+            let dir: i64 = if second >= 0 { 1 } else { -1 };
+            let mut cur = first;
+            let mut remaining = second.abs();
+            while remaining > 0 {
+                cur += dir;
+                if is_work(cur) {
+                    remaining -= 1;
+                }
+            }
+            Ok(CalcValue::Scalar(LiteralValue::Number(cur as f64)))
+        } else {
+            let (lo, hi, sign) = if first <= second { (first, second, 1i64) } else { (second, first, -1i64) };
+            if hi - lo > 3_000_000 {
+                return err(ExcelErrorKind::Num);
+            }
+            let mut count = 0i64;
+            for d in lo..=hi {
+                if is_work(d) {
+                    count += 1;
+                }
+            }
+            Ok(CalcValue::Scalar(LiteralValue::Int(count * sign)))
+        }
+    }
+}
+
+// ===== v323: AND / OR 区域内空格被忽略(对齐 Excel),覆盖 formualizer 自带实现 =====
+// 自带 AND 遇到 Empty 直接返回 FALSE,导致汇总含空格的区域时结果错误。
+#[derive(Debug)]
+struct RoeLogicalFn {
+    name: &'static str,
+    is_and: bool,
+}
+
+impl Function for RoeLogicalFn {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn min_args(&self) -> usize {
+        1
+    }
+
+    fn variadic(&self) -> bool {
+        true
+    }
+
+    fn arg_schema(&self) -> &'static [formualizer_eval::args::ArgSchema] {
+        static SCHEMA: std::sync::LazyLock<Vec<formualizer_eval::args::ArgSchema>> =
+            std::sync::LazyLock::new(|| {
+                let mut s = formualizer_eval::args::ArgSchema::any();
+                s.repeating = Some(1);
+                vec![s]
+            });
+        &SCHEMA
+    }
+
+    fn eval<'a, 'b, 'c>(
+        &self,
+        args: &'c [formualizer_eval::traits::ArgumentHandle<'a, 'b>],
+        _ctx: &dyn formualizer_eval::traits::FunctionContext<'b>,
+    ) -> Result<formualizer_eval::traits::CalcValue<'b>, ExcelError> {
+        use formualizer_eval::traits::CalcValue;
+        let mut first_error: Option<LiteralValue> = None;
+        let mut seen = false;
+        let mut result = self.is_and;
+        for h in args {
+            for v in h.lazy_values_owned()? {
+                let b = match v {
+                    LiteralValue::Error(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(v);
+                        }
+                        continue;
+                    }
+                    LiteralValue::Boolean(b) => b,
+                    LiteralValue::Number(n) => n != 0.0,
+                    LiteralValue::Int(i) => i != 0,
+                    // 空格、文本等:忽略
+                    _ => continue,
+                };
+                seen = true;
+                if self.is_and {
+                    if !b {
+                        result = false;
+                    }
+                } else if b {
+                    result = true;
+                }
+            }
+        }
+        if let Some(e) = first_error {
+            return Ok(CalcValue::Scalar(e));
+        }
+        if !seen {
+            return Ok(CalcValue::Scalar(LiteralValue::Error(ExcelError::new(
+                ExcelErrorKind::Value,
+            ))));
+        }
+        Ok(CalcValue::Scalar(LiteralValue::Boolean(result)))
     }
 }
 
@@ -2403,6 +3143,150 @@ mod tests {
     }
 
     #[test]
+    fn v323_formula_ref_to_empty_cell_is_zero() {
+        let sheet1 = sheet_with_column_a(
+            "Sheet1",
+            vec![CellValue::Number(10.0), CellValue::Empty],
+        );
+        let workbook = Workbook {
+            sheets: vec![sheet1],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        };
+        // Excel:公式直接引用空单元格,结果为 0(functions-excel-2010 Sheet2 的 F3 =L3)
+        match eval_formula(&workbook, "Sheet1", "A2") {
+            CellValue::Number(n) => assert_eq!(n, 0.0),
+            other => panic!("A2(空格): 期望数值 0,得到 {other:?}"),
+        }
+        match eval_formula(&workbook, "Sheet1", "A1") {
+            CellValue::Number(n) => assert_eq!(n, 10.0),
+            other => panic!("A1: 期望 10,得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v323_ceiling_floor_excel_semantics() {
+        // 期望值取自 sc_data_xlsx__ceiling-floor 里 Excel 的缓存值
+        let cases: &[(&str, f64)] = &[
+            ("CEILING(23.5,1)", 24.0), ("CEILING(-23.5,1)", -23.0),
+            ("CEILING(23.5,0)", 0.0), ("CEILING(-23.5,0)", 0.0),
+            ("CEILING(-23.5,-1)", -24.0),
+            ("FLOOR(23.5,1)", 23.0), ("FLOOR(-23.5,1)", -24.0),
+            ("FLOOR(-23.5,-1)", -23.0),
+            ("CEILING.MATH(23.5,1)", 24.0), ("CEILING.MATH(-23.5,1)", -23.0),
+            ("CEILING.MATH(23.5,0)", 0.0), ("CEILING.MATH(23.5,-1)", 24.0),
+            ("CEILING.MATH(-23.5,-1)", -23.0),
+            ("CEILING.MATH(23.5,1,0)", 24.0), ("CEILING.MATH(-23.5,1,0)", -23.0),
+            ("CEILING.MATH(-23.5,1,1)", -24.0), ("CEILING.MATH(23.5,0,1)", 0.0),
+            ("FLOOR.MATH(23.5,1)", 23.0), ("FLOOR.MATH(-23.5,1)", -24.0),
+            ("FLOOR.MATH(23.5,0)", 0.0), ("FLOOR.MATH(-23.5,-1)", -24.0),
+            ("FLOOR.MATH(-23.5,1,0)", -24.0), ("FLOOR.MATH(-23.5,1,1)", -23.0),
+            ("FLOOR.MATH(-23.5,1,-1)", -23.0), ("FLOOR.MATH(23.5,1,1)", 23.0),
+        ];
+        for (f, want) in cases {
+            assert_eq!(v318_num(f), *want, "{f}");
+        }
+        assert!(matches!(v318_eval("CEILING(23.5,-1)"), CellValue::Error(_)), "CEILING(正,负)应为错误");
+        assert!(matches!(v318_eval("FLOOR(23.5,-1)"), CellValue::Error(_)), "FLOOR(正,负)应为错误");
+        match v318_eval("FLOOR(23.5,0)") {
+            CellValue::Error(CellError::Div0) => {}
+            other => panic!("FLOOR(23.5,0) 期望 #DIV/0!,得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v323_and_or_ignore_empty_in_range() {
+        let sheet1 = sheet_with_column_a(
+            "Sheet1",
+            vec![
+                CellValue::Bool(true),
+                CellValue::Empty,
+                CellValue::Bool(true),
+                CellValue::Number(0.0),
+            ],
+        );
+        let workbook = Workbook {
+            sheets: vec![sheet1],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        };
+        let b = |f: &str| match eval_formula(&workbook, "Sheet1", f) {
+            CellValue::Bool(x) => Some(x),
+            _ => None,
+        };
+        // 区域里的空格被忽略(Excel):A1:A3 = TRUE,空,TRUE
+        assert_eq!(b("AND(A1:A3)"), Some(true), "AND 应忽略区域内空格");
+        assert_eq!(b("OR(A1:A3)"), Some(true));
+        // 数字 0 为 FALSE
+        assert_eq!(b("AND(A1:A4)"), Some(false));
+        assert_eq!(b("OR(A1:A4)"), Some(true));
+        assert_eq!(b("OR(A2,A4)"), Some(false));
+        // 只有空格:#VALUE!
+        assert!(matches!(
+            eval_formula(&workbook, "Sheet1", "AND(A2:A2)"),
+            CellValue::Error(CellError::Value)
+        ));
+        assert_eq!(b("AND(TRUE,TRUE)"), Some(true));
+        assert_eq!(b("AND(TRUE,FALSE)"), Some(false));
+        assert_eq!(b("OR(FALSE,FALSE)"), Some(false));
+    }
+
+    #[test]
+    fn v324_workday_intl_empty_weekend_arg() {
+        // 期望值取自 sc_data_xlsx__functions-excel-2010 Sheet1 B76~B79 里 Excel 的缓存值
+        // F44=41709;假期 G44:G47 = 41714,41733,41718,41640(此处放在 A1:A4)
+        let sheet1 = sheet_with_column_a(
+            "Sheet1",
+            vec![
+                CellValue::Number(41714.0),
+                CellValue::Number(41733.0),
+                CellValue::Number(41718.0),
+                CellValue::Number(41640.0),
+            ],
+        );
+        let workbook = Workbook {
+            sheets: vec![sheet1],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        };
+        let cases: &[(&str, f64)] = &[
+            ("WORKDAY.INTL(41709,24)", 41743.0),
+            ("WORKDAY.INTL(41709,24,,A1:A4)", 41745.0),
+            ("WORKDAY.INTL(41709,24,13,A1:A4)", 41740.0),
+            ("WORKDAY.INTL(41709,24,\"0101010\",A1:A4)", 41754.0),
+            ("NETWORKDAYS.INTL(41709,41733)", 19.0),
+            ("NETWORKDAYS.INTL(41709,41733,\"1001000\")", 18.0),
+            ("NETWORKDAYS.INTL(41709,41733,2,A1:A4)", 17.0),
+            ("NETWORKDAYS.INTL(41709,41733,,A1:A4)", 17.0),
+        ];
+        let mut fails: Vec<String> = Vec::new();
+        for (f, want) in cases {
+            match eval_formula(&workbook, "Sheet1", f) {
+                CellValue::Number(n) if n == *want => {}
+                other => fails.push(format!("{f}: 期望 {want},得到 {other:?}")),
+            }
+        }
+        assert!(fails.is_empty(), "失败项:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn v324_workday_intl_explicit_zero_still_num_error() {
+        for f in [
+            "WORKDAY.INTL(41709,24,0)",
+            "WORKDAY.INTL(41709,24,\"\")",
+            "NETWORKDAYS.INTL(41709,41733,0)",
+        ] {
+            assert!(matches!(v318_eval(f), CellValue::Error(CellError::Num)), "{f}");
+        }
+    }
+
+    #[test]
     fn v318_subtotal_function_numbers() {
         assert_eq!(v318_num("SUBTOTAL(109,A1:A3)"), 60.0);
         assert_eq!(v318_num("SUBTOTAL(101,A1:A3)"), 20.0);
@@ -2930,6 +3814,72 @@ mod tests {
         }
     }
 
+    // v328 ROOT-123: 命名区域/INDIRECT 在单格公式里应做隐式交集(取公式所在行)
+    fn v328_wb_with_score_names() -> Workbook {
+        let mut wb = make_workbook_with_named_range();
+        wb.named_ranges.insert(
+            "ScoreNames".to_string(),
+            roe_model::calc::CellRange { sheet: "Sheet1".to_string(), start: (0, 0), end: (2, 0) },
+        );
+        wb
+    }
+
+    fn v328_eval_at(wb: &Workbook, formula: &str, row0: u32, col0: u32) -> CellValue {
+        let resolver = SheetResolver::new(wb, "Sheet1");
+        eval_formula_with_deps_with_resolver_and_cell(resolver, formula, Some((row0, col0))).0
+    }
+
+    // v328 ROOT-123b: 定义名值是表引用 ScoresTable[Name](落在 named_formulas)
+    fn v328_wb_with_table_name() -> Workbook {
+        let mut wb = make_workbook_with_named_range();
+        // Sheet1 A1:A4:表头 + 数据 10/20/30(A1 原为 10,这里用表范围 A1:A4 看数据区 A2:A4)
+        wb.sheets[0].tables.push(roe_model::calc::Table {
+            name: "ScoresTable".to_string(),
+            range: roe_model::calc::CellRange { sheet: "Sheet1".to_string(), start: (0, 0), end: (3, 0) },
+            has_header: true,
+            has_totals: false,
+            columns: vec!["Name".to_string()],
+            auto_filter: None,
+            style_name: None,
+            show_first_column: false,
+            show_last_column: false,
+            show_row_stripes: true,
+            show_column_stripes: false,
+            theme_palette: Vec::new(),
+        });
+        wb.named_formulas.insert("ScoreNames".to_string(), "ScoresTable[Name]".to_string());
+        wb
+    }
+
+    #[test]
+    fn v328_indirect_table_ref_name_implicit_intersection() {
+        let wb = v328_wb_with_table_name();
+        // 数据区 A2:A4 = 20/30/(空);公式在第 3 行(row0=2)应取同行 A3=30(未修复时取首个=20)
+        let v = v328_eval_at(&wb, "INDIRECT(\"ScoreNames\")", 2, 5);
+        assert_eq!(v, CellValue::Number(30.0), "got {:?}", v);
+    }
+
+    #[test]
+    fn v328_indirect_named_range_implicit_intersection() {
+        let wb = v328_wb_with_score_names();
+        let v = v328_eval_at(&wb, "INDIRECT(\"ScoreNames\")", 1, 5);
+        assert_eq!(v, CellValue::Number(20.0), "got {:?}", v);
+    }
+
+    #[test]
+    fn v328_bare_named_range_implicit_intersection() {
+        let wb = v328_wb_with_score_names();
+        let v = v328_eval_at(&wb, "ScoreNames", 1, 5);
+        assert_eq!(v, CellValue::Number(20.0), "got {:?}", v);
+    }
+
+    #[test]
+    fn v328_named_range_implicit_intersection_outside_is_value_error() {
+        let wb = v328_wb_with_score_names();
+        let v = v328_eval_at(&wb, "INDIRECT(\"ScoreNames\")", 5, 5);
+        assert_eq!(v, CellValue::Error(CellError::Value), "got {:?}", v);
+    }
+
     #[test]
     fn test_named_range_sum_same_sheet() {
         let wb = make_workbook_with_named_range();
@@ -3231,4 +4181,112 @@ mod tests {
         }
     }
 
+    // ROOT-103 (v329): 命名常量数组 {1,,3} 含空元素。Excel 缓存 A1:C1 = 1,0,3
+    #[test]
+    fn v329_inline_array_with_empty_element() {
+        let wb = make_workbook_with_named_range();
+        let r = eval_formula(&wb, "Sheet1", "={1,,3}");
+        eprintln!("v329 inline => {:?}", r);
+        assert!(matches!(r, CellValue::Number(n) if (n - 1.0).abs() < 1e-9), "got {:?}", r);
+    }
+
+    #[test]
+    fn v329_named_constant_array_with_empty_element() {
+        let mut wb = make_workbook_with_named_range();
+        wb.named_formulas.insert("empty_array".to_string(), "{1,,3}".to_string());
+        let r = eval_formula(&wb, "Sheet1", "=empty_array");
+        eprintln!("v329 named => {:?}", r);
+        assert!(matches!(r, CellValue::Number(n) if (n - 1.0).abs() < 1e-9), "got {:?}", r);
+    }
+
+    #[test]
+    fn v329_fill_empty_array_elements() {
+        assert_eq!(fill_empty_array_elements("={1,,3}"), "={1,0,3}");
+        assert_eq!(fill_empty_array_elements("={,1}"), "={0,1}");
+        assert_eq!(fill_empty_array_elements("={1,}"), "={1,0}");
+        assert_eq!(fill_empty_array_elements("={1;;3}"), "={1;0;3}");
+        assert_eq!(fill_empty_array_elements("=SUM({1,,3})"), "=SUM({1,0,3})");
+    }
+
+    #[test]
+    fn v329_fill_empty_array_elements_leaves_normal_untouched() {
+        for f in ["={}", "={1,2;3,4}", "=\"a,,b\"", "={\"x,,y\",2}", "=SUM(A1,,B1)", "='a{,,}b'!A1"] {
+            assert_eq!(fill_empty_array_elements(f), f, "不应改动: {f}");
+        }
+    }
+
+    // tdf136364 (v329): SUM((A,B,C)) 括号联合引用,Excel 当作 SUM(A,B,C)
+    #[test]
+    fn v329_sum_parenthesized_union() {
+        let wb = make_workbook_with_named_range();
+        for f in ["=SUM((A1,A2,A3))", "=SUM((A1:A2,A3))"] {
+            match formualizer_parse::parse(f) {
+                Ok(ast) => eprintln!("v329 AST {f} => {:?}", ast.node_type),
+                Err(e) => eprintln!("v329 PARSE_ERR {f} => {:?}", e),
+            }
+            let r = eval_formula(&wb, "Sheet1", f);
+            eprintln!("v329 EVAL {f} => {:?}", r);
+        }
+        let r1 = eval_formula(&wb, "Sheet1", "=SUM((A1,A2,A3))");
+        let r2 = eval_formula(&wb, "Sheet1", "=SUM((A1:A2,A3))");
+        assert!(matches!(r1, CellValue::Number(n) if (n - 60.0).abs() < 1e-9), "r1 got {:?}", r1);
+        assert!(matches!(r2, CellValue::Number(n) if (n - 60.0).abs() < 1e-9), "r2 got {:?}", r2);
+    }
+
+    #[test]
+    fn v329_union_flatten_other_aggregates() {
+        let wb = make_workbook_with_named_range();
+        let c = eval_formula(&wb, "Sheet1", "=COUNT((A1,A2,A3))");
+        assert!(matches!(c, CellValue::Number(n) if (n - 3.0).abs() < 1e-9), "count got {:?}", c);
+        let m = eval_formula(&wb, "Sheet1", "=MAX((A1,A3))+SUM((A1,A2),A3)");
+        assert!(matches!(m, CellValue::Number(n) if (n - 90.0).abs() < 1e-9), "max got {:?}", m);
+    }
+
+    /// v334 ROOT-130(tdf162093): FORMULATEXT 引擎先调 inspect_reference,
+    /// 适配层未实现(默认 Ok(None))时直接 #N/A。A1 为普通公式格,
+    /// B1 = FORMULATEXT(A1) 应得到 A1 的公式文本。
+    #[test]
+    fn v334_formulatext_returns_formula_source() {
+        let mut sheet1 = sheet_with_column_a(
+            "Sheet1",
+            vec![
+                CellValue::Formula {
+                    source: "=SUM(A2:A3)".to_string(),
+                    cached: Box::new(CellValue::Number(5.0)),
+                },
+                CellValue::Number(2.0),
+                CellValue::Number(3.0),
+            ],
+        );
+        sheet1.name = "Sheet1".to_string();
+        let workbook = Workbook {
+            sheets: vec![sheet1],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        };
+        let v = eval_formula(&workbook, "Sheet1", "=FORMULATEXT(A1)");
+        assert!(
+            matches!(&v, CellValue::Text(t) if t.as_str() == "=SUM(A2:A3)"),
+            "FORMULATEXT(A1) got {:?}",
+            v
+        );
+    }
+}
+
+#[cfg(test)]
+mod v353_indirect_range_tests {
+    use super::*;
+
+    #[test]
+    fn v353_rewrite_ref_colon_indirect() {
+        assert_eq!(
+            rewrite_ref_colon_indirect("SUM(H2:INDIRECT(ADDRESS(ROW()-1,COLUMN())))"),
+            "SUM(INDIRECT(\"H2:\"&(ADDRESS(ROW()-1,COLUMN()))))"
+        );
+        assert_eq!(rewrite_ref_colon_indirect("SUM(A1:B2)"), "SUM(A1:B2)");
+        assert_eq!(rewrite_ref_colon_indirect("INDIRECT(\"A1:INDIRECT(\")"), "INDIRECT(\"A1:INDIRECT(\")");
+        assert_eq!(rewrite_ref_colon_indirect("$H$2:INDIRECT(\"H7\")"), "INDIRECT(\"$H$2:\"&(\"H7\"))");
+    }
 }

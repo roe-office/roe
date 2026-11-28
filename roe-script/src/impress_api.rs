@@ -734,7 +734,7 @@ pub fn register(engine: &mut Engine) {
 /// 独立成普通函数（而非内联在 register_fn 闭包里）是因为闭包返回类型是
 /// String（Rhai 要求），无法在闭包体内直接用 `?` 操作符做 Result 传播；
 /// 抽成这个函数后内部可以自由用 `?`，调用处再统一转换成 String 错误信息。
-fn parse_background_json(background_json: &str) -> Result<FillStyle, String> {
+pub fn parse_background_json(background_json: &str) -> Result<FillStyle, String> {
     let parsed: serde_json::Value = serde_json::from_str(background_json)
         .map_err(|e| format!("JSON 解析失败: {e}"))?;
 

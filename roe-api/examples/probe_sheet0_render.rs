@@ -58,7 +58,7 @@ fn main() {
         }
     }
 
-    let mut renderer = CalcTileRenderer::new(&wb);
+    let mut renderer = roe_api::test_support::new_renderer(&wb);
     renderer.sheet_idx = 0;
     let vw = 1200u32;
     let vh = 800u32;

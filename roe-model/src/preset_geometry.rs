@@ -172,7 +172,7 @@ pub struct PresetShapeFormula {
 
 /// 内置几何常量（对应 OnlyOffice `Geometry.js` 第111-119行 `oGdLst` 预置
 /// 表），单位统一为 1/60000 度（角度类）或与 w/h 同量纲（长度类）。
-fn builtin_constants(w: f64, h: f64) -> HashMap<&'static str, f64> {
+pub(crate) fn builtin_constants(w: f64, h: f64) -> HashMap<&'static str, f64> {
     let mut m = HashMap::new();
     m.insert("_3cd4", 16_200_000.0);
     m.insert("_3cd8", 8_100_000.0);
@@ -238,7 +238,7 @@ fn eval_atan2(y: f64, x: f64) -> f64 { y.atan2(x) * C_TO_DEG }
 /// 对照 OnlyOffice `CalculateGuideValue`（`Geometry.js` 第161-270行）
 /// 逐分支移植，含该函数末尾 `if(isNaN(...)) gdLst[name]=0` 的 NaN 兜底
 /// （避免非法输入导致后续路径计算全链路传播 NaN）。
-fn eval_guide(def: &GuideDef, ctx: &mut HashMap<&'static str, f64>) {
+pub(crate) fn eval_guide(def: &GuideDef, ctx: &mut HashMap<&'static str, f64>) {
     let resolve = |r: &GuideRef, ctx: &HashMap<&'static str, f64>| -> f64 {
         match r {
             GuideRef::Literal(v) => *v,
@@ -734,7 +734,20 @@ pub static ROUND_RECT_FORMULA: PresetShapeFormula = PresetShapeFormula {
 pub static ELLIPSE_FORMULA: PresetShapeFormula = PresetShapeFormula {
     name: "ellipse",
     default_adj: &[],
-    guides: &[],
+    guides: &[
+        GuideDef { name: "idx", op: GuideOp::Cos,
+            args: [GuideRef::named("wd2"), GuideRef::lit(2700000.0), GuideRef::lit(0.0)] },
+        GuideDef { name: "idy", op: GuideOp::Sin,
+            args: [GuideRef::named("hd2"), GuideRef::lit(2700000.0), GuideRef::lit(0.0)] },
+        GuideDef { name: "il", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("hc"), GuideRef::lit(0.0), GuideRef::named("idx")] },
+        GuideDef { name: "ir", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("hc"), GuideRef::named("idx"), GuideRef::lit(0.0)] },
+        GuideDef { name: "it", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("vc"), GuideRef::lit(0.0), GuideRef::named("idy")] },
+        GuideDef { name: "ib", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("vc"), GuideRef::named("idy"), GuideRef::lit(0.0)] },
+    ],
     path: &[
         PathCmdDef::MoveTo { x: GuideRef::named("l"), y: GuideRef::named("vc") },
         PathCmdDef::ArcTo {
@@ -882,6 +895,9 @@ pub static STAR5_FORMULA: PresetShapeFormula = PresetShapeFormula {
             args: [GuideRef::named("svc"), GuideRef::lit(0.0), GuideRef::named("sdy2")] },
         GuideDef { name: "sy3", op: GuideOp::PlusMinus,
             args: [GuideRef::named("svc"), GuideRef::named("ihd2"), GuideRef::lit(0.0)] },
+        // v378c: 调整手柄位置引用(OnlyOffice star5: yAdj = svc - ihd2)
+        GuideDef { name: "yAdj", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("svc"), GuideRef::lit(0.0), GuideRef::named("ihd2")] },
     ],
     path: &[
         PathCmdDef::MoveTo { x: GuideRef::named("x1"), y: GuideRef::named("y1") },
@@ -979,6 +995,18 @@ pub static DONUT_FORMULA: PresetShapeFormula = PresetShapeFormula {
             args: [GuideRef::named("wd2"), GuideRef::lit(0.0), GuideRef::named("dr")] },
         GuideDef { name: "ihd2", op: GuideOp::PlusMinus,
             args: [GuideRef::named("hd2"), GuideRef::lit(0.0), GuideRef::named("dr")] },
+        GuideDef { name: "idx", op: GuideOp::Cos,
+            args: [GuideRef::named("wd2"), GuideRef::lit(2700000.0), GuideRef::lit(0.0)] },
+        GuideDef { name: "idy", op: GuideOp::Sin,
+            args: [GuideRef::named("hd2"), GuideRef::lit(2700000.0), GuideRef::lit(0.0)] },
+        GuideDef { name: "il", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("hc"), GuideRef::lit(0.0), GuideRef::named("idx")] },
+        GuideDef { name: "ir", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("hc"), GuideRef::named("idx"), GuideRef::lit(0.0)] },
+        GuideDef { name: "it", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("vc"), GuideRef::lit(0.0), GuideRef::named("idy")] },
+        GuideDef { name: "ib", op: GuideOp::PlusMinus,
+            args: [GuideRef::named("vc"), GuideRef::named("idy"), GuideRef::lit(0.0)] },
     ],
     path: &[
         // 外圆
@@ -14679,5 +14707,78 @@ mod tests {
             ALL_PRESET_SHAPES.len(),
             failures.join("\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_cxn_audit {
+    use super::*;
+
+    fn pts(name: &str, w: f64, h: f64) -> Vec<ConnectionPoint> {
+        let f = find_preset_shape(name).expect("preset");
+        get_connection_points(f, w, h, &HashMap::new())
+    }
+
+    #[test]
+    fn ellipse_eight_points() {
+        let p = pts("ellipse", 100.0, 100.0);
+        assert_eq!(p.len(), 8);
+        let lo = (50.0 - 50.0 * (std::f64::consts::PI / 4.0).cos()) as f32;
+        let hi = 100.0 - lo;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(p[1].x, lo) && near(p[1].y, lo), "idx1 {:?}", p[1]);
+        assert!(near(p[3].x, lo) && near(p[3].y, hi), "idx3 {:?}", p[3]);
+        assert!(near(p[5].x, hi) && near(p[5].y, hi), "idx5 {:?}", p[5]);
+        assert!(near(p[7].x, hi) && near(p[7].y, lo), "idx7 {:?}", p[7]);
+    }
+
+    #[test]
+    fn rect_four_points_order() {
+        let p = pts("rect", 100.0, 60.0);
+        assert_eq!(p.len(), 4);
+        assert_eq!((p[0].x, p[0].y), (50.0, 0.0));
+        assert_eq!((p[1].x, p[1].y), (0.0, 30.0));
+        assert_eq!((p[2].x, p[2].y), (50.0, 60.0));
+        assert_eq!((p[3].x, p[3].y), (100.0, 30.0));
+    }
+
+    #[test]
+    fn all_cxn_refs_resolve() {
+        let mut bad: Vec<String> = Vec::new();
+        for f in ALL_PRESET_SHAPES.iter() {
+            let mut known: std::collections::HashSet<&str> =
+                builtin_constants(100.0, 100.0).keys().copied().collect();
+            for &(n, _) in f.default_adj { known.insert(n); }
+            for g in f.guides { known.insert(g.name); }
+            for c in f.cxn_lst {
+                for r in [&c.ang, &c.x, &c.y] {
+                    if let GuideRef::Named(n) = r {
+                        // 已知例外：curvedLeftArrow 的 cxn[?] 角度引用 cd3，OnlyOffice
+                        // 源码(CreateGeometry.js:2613)自身也未定义 cd3。只影响连接点
+                        // 方向角，不影响位置(l,y6)，吸附只用位置，故放行；真实角度未核实。
+                        if f.name == "curvedLeftArrow" && *n == "cd3" { continue; }
+                        if !known.contains(n) { bad.push(format!("{}:{}", f.name, n)); }
+                    }
+                }
+            }
+        }
+        bad.sort();
+        bad.dedup();
+        assert!(bad.is_empty(), "cxnLst 未定义引用: {:?}", bad);
+    }
+}
+
+#[cfg(test)]
+mod tests_donut_cxn {
+    use super::*;
+
+    #[test]
+    fn donut_eight_points() {
+        let f = find_preset_shape("donut").expect("donut");
+        let p = get_connection_points(f, 100.0, 100.0, &HashMap::new());
+        assert_eq!(p.len(), 8);
+        let lo = (50.0 - 50.0 * (std::f64::consts::PI / 4.0).cos()) as f32;
+        assert!((p[1].x - lo).abs() < 0.01 && (p[1].y - lo).abs() < 0.01, "idx1 {:?}", p[1]);
+        assert!((p[5].x - (100.0 - lo)).abs() < 0.01, "idx5 {:?}", p[5]);
     }
 }

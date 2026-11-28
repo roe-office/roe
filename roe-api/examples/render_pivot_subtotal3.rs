@@ -97,13 +97,13 @@ fn main() {
 
     let on = pivot_sheet_into_workbook_v2_opt(
         &mut wb, 0, &cfg, "PivotOn".into(), &[],
-        PivotOpts { row_subtotals: true, col_subtotals: true },
+        PivotOpts { row_subtotals: true, col_subtotals: true, row_sub_off_mask: 0 },
     ).expect("pivot on");
     render(&wb, on, "/tmp/roe_pivot_sub3_on.png");
 
     let off = pivot_sheet_into_workbook_v2_opt(
         &mut wb, 0, &cfg, "PivotOff".into(), &[],
-        PivotOpts { row_subtotals: false, col_subtotals: false },
+        PivotOpts { row_subtotals: false, col_subtotals: false, row_sub_off_mask: 0 },
     ).expect("pivot off");
     render(&wb, off, "/tmp/roe_pivot_sub3_off.png");
 }

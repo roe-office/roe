@@ -359,6 +359,7 @@ pub fn chart_model_to_svg(model: &ChartModel, width: u32, height: u32) -> Option
                 .collect();
             // ROE-FIX(scatter-xmax): X 轴范围 0~点数+1,整数刻度,与 Word/WPS 一致
             let scatter_pts = model.series.iter().map(|s| s.data.len()).max().unwrap_or(0);
+            let is_bubble_chart = !model.series.is_empty() && model.series.iter().all(|t| t.sizes.as_ref().map_or(false, |z| z.len() >= t.data.len()));
             let scatter_real_x: Option<(f32, f32, usize)> = {
                 let xs: Vec<f32> = model.series.iter().filter_map(|s| s.x_values.as_ref()).flatten().map(|&v| v as f32).collect();
                 if xs.is_empty() { None } else {
@@ -372,6 +373,8 @@ pub fn chart_model_to_svg(model: &ChartModel, width: u32, height: u32) -> Option
                     let lo = if minx >= 0.0 && minx <= span { 0.0 } else { (minx / step).floor() * step };
                     let mut hi = (maxx / step).ceil() * step;
                     if hi <= lo { hi = lo + step; }
+                    // 气泡图:最大 X 落在末刻度上时圆心会压边被裁,多留一格
+                    if is_bubble_chart && hi - maxx < step * 0.5 { hi += step; }
                     Some((lo, hi, (((hi - lo) / step).round() as usize).max(1)))
                 }
             };

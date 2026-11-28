@@ -1,7 +1,8 @@
 //! 图表数据源刷新:按 ChartModel.source 从单元格区域重读数据,保留样式字段。
 //! 渲染前由 roe-api 在可变借用阶段调用;非数字格静默按 0 处理。
 
-use roe_model::calc::{CellValue, Workbook};
+use roe_model::calc::{CellValue, PivotMeta, Workbook};
+use roe_model::pivot_layout::pivot_leaf_paths;
 use roe_model::impress::{ChartKind, ChartSeries};
 
 /// 与前台 chart_registry::parse_num 同规则:千分位逗号、百分号除 100、拒绝 inf/nan。
@@ -102,12 +103,61 @@ fn apply_data(chart: &mut roe_model::impress::ChartModel, d: ChartData) -> bool 
     true
 }
 
+/// 透视图取数上限(沿用样式补丁校验的 MAX_SOURCE_*),超出截断不报错。
+const MAX_PIVOT_ROWS: usize = 500;
+const MAX_PIVOT_SERIES: usize = 12;
+
+/// 透视图取数:不读单元格,按 PivotMeta 叶子路径从 data 取值。
+/// 分类=行叶子(多层用 " / " 连接),系列=列叶子 x 值字段;无行/列字段时用单个空路径。
+/// 行/列叶子为空但表头树非空(全是空白分类)时返回 None,调用方保留上次数据。
+pub fn data_from_pivot(kind: &ChartKind, meta: &PivotMeta) -> Option<ChartData> {
+    if meta.value_fields.is_empty() { return None; }
+    let (mut rows, cols) = pivot_leaf_paths(meta);
+    if rows.is_empty() {
+        if !meta.row_tree.children.is_empty() { return None; }
+        rows = vec![Vec::new()];
+    }
+    let cols = if cols.is_empty() {
+        if !meta.col_tree.children.is_empty() { return None; }
+        vec![Vec::new()]
+    } else { cols };
+    rows.truncate(MAX_PIVOT_ROWS);
+    let x_labels: Vec<String> = rows.iter()
+        .map(|p| if p.is_empty() { "总计".to_string() } else { p.join(" / ") })
+        .collect();
+    let nv = meta.value_fields.len();
+    let mut series: Vec<SeriesData> = Vec::new();
+    'outer: for cp in &cols {
+        for (vi, vf) in meta.value_fields.iter().enumerate() {
+            if series.len() >= MAX_PIVOT_SERIES { break 'outer; }
+            let base = cp.join(" / ");
+            let name = if cp.is_empty() { vf.name.clone() }
+                else if nv > 1 { format!("{} - {}", base, vf.name) }
+                else { base };
+            let name = if name.trim().is_empty() { format!("系列 {}", series.len() + 1) } else { name };
+            let data: Vec<f64> = rows.iter().map(|rp| meta.data.get(rp, cp, vi).unwrap_or(0.0)).collect();
+            series.push(SeriesData { name, data, x_values: None, sizes: None });
+        }
+    }
+    if matches!(kind, ChartKind::Pie | ChartKind::Doughnut) { series.truncate(1); }
+    if series.is_empty() { return None; }
+    Some(ChartData { x_labels, series })
+}
+
 /// 刷新 sheet_idx 上所有带 source 的浮动图表。返回是否有图表被更新。
 pub fn refresh_chart_sources(wb: &mut Workbook, sheet_idx: usize) -> bool {
     let Some(sheet) = wb.sheets.get(sheet_idx) else { return false };
     let mut updates: Vec<(usize, ChartData)> = Vec::new();
     for (i, ch) in sheet.floating_charts.iter().enumerate() {
         let Some(src) = &ch.source else { continue };
+        // 透视图:按表名找透视结果表,从 PivotMeta 取数;找不到/取不出则保留上次数据
+        if let Some(pname) = &src.pivot {
+            let meta = wb.sheets.iter().find(|s| &s.name == pname).and_then(|s| s.pivot.as_ref());
+            if let Some(d) = meta.and_then(|m| data_from_pivot(&ch.kind, m)) {
+                updates.push((i, d));
+            }
+            continue;
+        }
         let Some(ssheet) = wb.sheets.get(src.sheet as usize) else { continue };
         let (r1, r2) = (src.r1.min(src.r2), src.r1.max(src.r2));
         let (c1, c2) = (src.c1.min(src.c2), src.c1.max(src.c2));
@@ -133,6 +183,92 @@ pub fn refresh_chart_sources(wb: &mut Workbook, sheet_idx: usize) -> bool {
 mod tests {
     use super::*;
     fn n(v: f64) -> CellValue { CellValue::Number(v) }
+
+    use roe_model::calc::{PivotFieldDef, PivotHeaderNode};
+
+    fn pv_rows_meta() -> PivotMeta {
+        let leaf = |v: &str| PivotHeaderNode::new(v);
+        let sub = |v: &str| PivotHeaderNode { value: v.into(), is_subtotal: true, ..Default::default() };
+        let mut east = PivotHeaderNode::new("East");
+        east.children = vec![leaf("Apple"), leaf("Banana"), sub("East")];
+        let mut west = PivotHeaderNode::new("West");
+        west.children = vec![leaf("Apple"), leaf("Banana"), sub("West")];
+        let mut m = PivotMeta {
+            value_fields: vec![PivotFieldDef::new("SalesSum")],
+            row_tree: PivotHeaderNode { children: vec![east, west], ..Default::default() },
+            ..Default::default()
+        };
+        let s = |x: &str| x.to_string();
+        m.data.insert(vec![s("East"), s("Apple")], vec![], 0, 100.0);
+        m.data.insert(vec![s("East"), s("Banana")], vec![], 0, 200.0);
+        m.data.insert(vec![s("East"), s("")], vec![], 0, 300.0);
+        m.data.insert(vec![s("West"), s("Apple")], vec![], 0, 150.0);
+        m.data.insert(vec![s("West"), s("Banana")], vec![], 0, 50.0);
+        m.data.insert(vec![], vec![], 0, 500.0);
+        m
+    }
+
+    #[test]
+    fn pivot_data_rows_only_skips_subtotals_and_totals() {
+        let d = data_from_pivot(&ChartKind::Bar, &pv_rows_meta()).unwrap();
+        assert_eq!(d.x_labels, vec!["East / Apple", "East / Banana", "West / Apple", "West / Banana"]);
+        assert_eq!(d.series.len(), 1);
+        assert_eq!(d.series[0].name, "SalesSum");
+        assert_eq!(d.series[0].data, vec![100.0, 200.0, 150.0, 50.0]);
+    }
+
+    #[test]
+    fn pivot_data_columns_times_value_fields() {
+        let mut m = pv_rows_meta();
+        m.value_fields = vec![PivotFieldDef::new("SalesSum"), PivotFieldDef::new("Qty")];
+        m.col_tree = PivotHeaderNode {
+            children: vec![PivotHeaderNode::new("Q1"), PivotHeaderNode::new("Q2")],
+            ..Default::default()
+        };
+        let s = |x: &str| x.to_string();
+        m.data.insert(vec![s("East"), s("Apple")], vec![s("Q1")], 0, 1.0);
+        m.data.insert(vec![s("East"), s("Apple")], vec![s("Q1")], 1, 2.0);
+        m.data.insert(vec![s("West"), s("Banana")], vec![s("Q2")], 1, 9.0);
+        let d = data_from_pivot(&ChartKind::Bar, &m).unwrap();
+        let names: Vec<&str> = d.series.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, vec!["Q1 - SalesSum", "Q1 - Qty", "Q2 - SalesSum", "Q2 - Qty"]);
+        assert_eq!(d.series[0].data, vec![1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(d.series[1].data, vec![2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(d.series[3].data, vec![0.0, 0.0, 0.0, 9.0]);
+    }
+
+    #[test]
+    fn pivot_data_caps_rows_series_and_pie() {
+        let mut m = PivotMeta {
+            value_fields: vec![PivotFieldDef::new("V")],
+            row_tree: PivotHeaderNode {
+                children: (0..600).map(|i| PivotHeaderNode::new(format!("r{i}"))).collect(),
+                ..Default::default()
+            },
+            col_tree: PivotHeaderNode {
+                children: (0..20).map(|i| PivotHeaderNode::new(format!("c{i}"))).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let d = data_from_pivot(&ChartKind::Bar, &m).unwrap();
+        assert_eq!(d.x_labels.len(), 500);
+        assert_eq!(d.series.len(), 12);
+        assert_eq!(d.series[0].data.len(), 500);
+        let p = data_from_pivot(&ChartKind::Pie, &m).unwrap();
+        assert_eq!(p.series.len(), 1);
+        m.value_fields.clear();
+        assert!(data_from_pivot(&ChartKind::Bar, &m).is_none());
+    }
+
+    #[test]
+    fn pivot_data_no_row_fields_uses_total_label() {
+        let mut m = PivotMeta { value_fields: vec![PivotFieldDef::new("V")], ..Default::default() };
+        m.data.insert(vec![], vec![], 0, 7.0);
+        let d = data_from_pivot(&ChartKind::Bar, &m).unwrap();
+        assert_eq!(d.x_labels, vec!["总计"]);
+        assert_eq!(d.series[0].data, vec![7.0]);
+    }
     fn t(s: &str) -> CellValue { CellValue::Text(s.to_string()) }
 
     #[test]

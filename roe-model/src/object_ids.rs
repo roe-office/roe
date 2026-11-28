@@ -56,7 +56,7 @@ mod tests {
     }
 
     fn shape() -> FloatingShape {
-        FloatingShape { stroke: None,
+        FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: crate::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
             id: 0,
             x_pt: 0.0, y_pt: 0.0, width_pt: 10.0, height_pt: 10.0,
             rot: 0.0, flip_v: false,

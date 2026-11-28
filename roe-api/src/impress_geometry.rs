@@ -363,6 +363,87 @@ pub extern "C" fn roe_impress_get_connection_points(handle: u64, slide_idx: u32,
     }
 }
 
+/// 查询预设形状的调整手柄(黄色菱形/圆点)。仅支持顶层 PresetPath 且 preset_name 非空的形状。
+/// 返回 JSON 数组:`[{"index":0,"kind":"xy","x":页面x,"y":页面y,"lx":局部x,"ly":局部y}]`,
+/// x/y 已含旋转与翻转变换(文档页面 pt 坐标),lx/ly 为形状局部坐标。
+/// 预设形状本身无手柄时返回 `[]`;非 PresetPath / custGeom / 查不到公式返回 null。
+/// 调用方需用 roe_free_string 释放返回值。
+#[no_mangle]
+pub extern "C" fn roe_impress_shape_handles(handle: u64, slide_idx: u32, shape_id: u32) -> *mut c_char {
+    use roe_model::preset_handle_eval::{eval_handles, local_to_global};
+    use roe_model::preset_handles::HandleKind;
+    let json = with_shape(handle, slide_idx, shape_id, "roe_impress_shape_handles", |shape| {
+        let ShapeGeometry::PresetPath(pd) = &shape.geometry else {
+            return Err("形状几何不是 PresetPath,无调整手柄".to_string());
+        };
+        if pd.preset_name.is_empty() {
+            return Err("形状为 custGeom,无调整手柄".to_string());
+        }
+        let formula = find_preset_shape(&pd.preset_name)
+            .ok_or_else(|| format!("preset_name={} 查不到公式", pd.preset_name))?;
+        let ov: HashMap<&str, f64> = pd.adj_overrides.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let (w, h) = shape.position.extent;
+        let items: Vec<String> = eval_handles(formula, w as f64, h as f64, &ov)
+            .iter()
+            .map(|hi| {
+                let (gx, gy) = local_to_global(&shape.position, hi.x, hi.y);
+                let kind = match hi.kind { HandleKind::Xy => "xy", HandleKind::Polar => "polar" };
+                format!(
+                    "{{\"index\":{},\"kind\":\"{}\",\"x\":{:.2},\"y\":{:.2},\"lx\":{:.2},\"ly\":{:.2}}}",
+                    hi.index, kind, gx, gy, hi.x, hi.y
+                )
+            })
+            .collect();
+        Ok(format!("[{}]", items.join(",")))
+    });
+    match json {
+        Some(j) => json_to_cstring(j, "roe_impress_shape_handles"),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 拖动第 index 个调整手柄到页面坐标 (x, y)(pt)。内部先用形状逆变换转回局部坐标,
+/// 再按 OnlyOffice 两点标定法算出新的 adj 值,写回 PresetPathData.adj_overrides,
+/// 并按新 adj 重新求值 commands。不包撤销事务,调用方自行 begin_edit/commit_edit。
+/// 有 adj 被更新返回 true;无手柄/该轴不可拖/形状不支持/无效句柄返回 false。
+#[no_mangle]
+pub extern "C" fn roe_impress_shape_drag_handle(handle: u64, slide_idx: u32, shape_id: u32, index: u32, x: f32, y: f32) -> bool {
+    use roe_model::preset_handle_eval::{drag_handle, global_to_local};
+    let r = with_shape_mut(handle, slide_idx, shape_id, "roe_impress_shape_drag_handle", |shape| {
+        let (lx, ly) = global_to_local(&shape.position, x as f64, y as f64);
+        let (w, h) = shape.position.extent;
+        let ShapeGeometry::PresetPath(pd) = &mut shape.geometry else {
+            return Err("形状几何不是 PresetPath,无调整手柄".to_string());
+        };
+        if pd.preset_name.is_empty() {
+            return Err("形状为 custGeom,无调整手柄".to_string());
+        }
+        let formula = find_preset_shape(&pd.preset_name)
+            .ok_or_else(|| format!("preset_name={} 查不到公式", pd.preset_name))?;
+        let updates: Vec<(&'static str, f64)> = {
+            let ov: HashMap<&str, f64> = pd.adj_overrides.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            drag_handle(formula, w as f64, h as f64, &ov, index as usize, lx, ly)
+        };
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        for (name, val) in updates {
+            if let Some(e) = pd.adj_overrides.iter_mut().find(|(n, _)| n == name) {
+                e.1 = val;
+            } else {
+                pd.adj_overrides.push((name.to_string(), val));
+            }
+        }
+        let cmds = {
+            let adj_map: HashMap<&str, f64> = pd.adj_overrides.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+            roe_model::preset_geometry::eval_preset_shape(formula, w as f64, h as f64, &adj_map)
+        };
+        pd.commands = cmds;
+        Ok(true)
+    });
+    r.unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1743,6 +1824,236 @@ pub extern "C" fn roe_impress_delete_shape(handle: u64, slide_idx: u32, shape_id
 }
 
 
+/// 复制形状:把 (slide_idx, shape_id) 对应的整个 Shape 序列化成 JSON 返回。
+/// 图形/文本框/图片/图表/表格/分组通用(图片和图表数据都内嵌在 Shape 里)。
+/// 失败返回 null;调用方需用 roe_free_string 释放。
+#[no_mangle]
+pub extern "C" fn roe_impress_copy_shape(handle: u64, slide_idx: u32, shape_id: u32) -> *mut c_char {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        let slide = pres
+            .slides
+            .get(slide_idx as usize)
+            .ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
+        let sh = find_shape(slide, shape_id).ok_or_else(|| format!("shape_id={shape_id} 不存在"))?;
+        serde_json::to_string(sh).map_err(|e| e.to_string())
+    });
+    match result {
+        None => {
+            set_last_error("roe_impress_copy_shape: 无效句柄".to_string());
+            std::ptr::null_mut()
+        }
+        Some(Err(msg)) => {
+            set_last_error(format!("roe_impress_copy_shape: {msg}"));
+            std::ptr::null_mut()
+        }
+        Some(Ok(j)) => json_to_cstring(j, "roe_impress_copy_shape"),
+    }
+}
+
+/// 粘贴形状:反序列化 json,分配新 id(页内 max+1),整体平移 (dx, dy) pt,
+/// 清除占位符身份和连接关系(目标形状没一起复制,id 不能沿用),追加到页尾。
+/// 不带撤销事务,调用方自行 begin_edit/commit_edit。成功返回新 id,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_impress_paste_shape(handle: u64, slide_idx: u32, json: *const c_char, dx: f32, dy: f32) -> i32 {
+    if json.is_null() {
+        set_last_error("roe_impress_paste_shape: json 为空指针".to_string());
+        return -1;
+    }
+    let text = match unsafe { std::ffi::CStr::from_ptr(json) }.to_str() {
+        Ok(t) => t.to_string(),
+        Err(_) => {
+            set_last_error("roe_impress_paste_shape: json 不是合法 UTF-8".to_string());
+            return -1;
+        }
+    };
+    let mut shape: Shape = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("roe_impress_paste_shape: 反序列化失败: {e}"));
+            return -1;
+        }
+    };
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &mut entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        let slide = pres
+            .slides
+            .get_mut(slide_idx as usize)
+            .ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
+        let next_id = slide.shapes.iter().map(|sh| sh.id).max().unwrap_or(0) + 1;
+        shape.id = next_id;
+        shape.position.offset = (shape.position.offset.0 + dx, shape.position.offset.1 + dy);
+        // 占位符副本清标记后,fill 为 None 会被渲染层套用主题 accent1 半透明兜底(蓝底);
+        // 仅对占位符副本补显式无填充,与 roe_impress_set_shape_fill_json 一致。
+        if shape.placeholder.is_some() && shape.style.fill.is_none() {
+            shape.style.fill = Some(roe_model::common::FillStyle::None);
+        }
+        shape.placeholder = None;
+        shape.st_cxn = None;
+        shape.end_cxn = None;
+        slide.shapes.push(shape);
+        Ok(next_id)
+    });
+    match result {
+        None => {
+            set_last_error("roe_impress_paste_shape: 无效句柄".to_string());
+            -1
+        }
+        Some(Err(msg)) => {
+            set_last_error(format!("roe_impress_paste_shape: {msg}"));
+            -1
+        }
+        Some(Ok(id)) => id as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests_copy_paste {
+    use super::*;
+    use crate::handle::{DocumentEntry, WriterOptions};
+    use roe_model::impress::{Presentation, Slide};
+    use std::collections::{HashMap as StdMap, VecDeque};
+    use std::ffi::CString;
+
+    fn make_handle() -> u64 {
+        let pres = Presentation {
+            styles: roe_model::style::StyleRegistry::default(),
+            slide_size: (960.0, 540.0),
+            slides: vec![Slide { layout_idx: None,
+                shapes: vec![],
+                master_idx: None,
+                animation_tree: Default::default(),
+                transition: None,
+                notes: None,
+                background: None,
+                layout_shapes: vec![],
+            }],
+            master_slides: vec![],
+            theme_colors: Default::default(),
+            default_text_style: Default::default(),
+        };
+        handle::insert(DocumentEntry {
+            doc: RoeDocument::Impress(pres),
+            snapshot: None,
+            is_shadow: false,
+            events: VecDeque::new(),
+            animation: StdMap::new(),
+            writer_layout_cache: None,
+            writer_font_registry: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            writer_options: WriterOptions::default(),
+            impress_font_registry: None,
+            writer_parley_font_context: None,
+            calc_engine: None,
+            pending_comment_hits: Vec::new(),
+        })
+    }
+
+    fn copy_json(h: u64, id: u32) -> CString {
+        let p = roe_impress_copy_shape(h, 0, id);
+        assert!(!p.is_null());
+        let owned = unsafe { CString::from_raw(p) };
+        owned
+    }
+
+    fn get_shape(h: u64, id: u32) -> Shape {
+        handle::with_entry(h, |e| match &e.doc {
+            RoeDocument::Impress(p) => p.slides[0].shapes.iter().find(|s| s.id == id).cloned(),
+            _ => None,
+        }).unwrap().unwrap()
+    }
+
+    #[test]
+    fn paste_assigns_new_id_and_offsets() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        let a = roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0);
+        assert_eq!(a, 1);
+        let j = copy_json(h, 1);
+        let b = roe_impress_paste_shape(h, 0, j.as_ptr(), 12.0, 12.0);
+        let c = roe_impress_paste_shape(h, 0, j.as_ptr(), 24.0, 24.0);
+        assert_eq!((b, c), (2, 3));
+        assert_eq!(get_shape(h, 2).position.offset, (22.0, 22.0));
+        assert_eq!(get_shape(h, 3).position.offset, (34.0, 34.0));
+        assert_eq!(get_shape(h, 1).position.offset, (10.0, 10.0));
+        assert_eq!(roe_impress_paste_shape(h, 9, j.as_ptr(), 0.0, 0.0), -1);
+        assert!(roe_impress_copy_shape(h, 0, 99).is_null());
+    }
+
+    #[test]
+    fn paste_clears_connections() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        let line = CString::new("line").unwrap();
+        roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0);
+        let l = roe_impress_insert_shape(h, 0, line.as_ptr(), 0.0, 100.0, 50.0, 50.0);
+        handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &mut e.doc {
+                let sh = p.slides[0].shapes.iter_mut().find(|s| s.id == l as u32).unwrap();
+                sh.st_cxn = Some((1, 3));
+                sh.end_cxn = Some((1, 1));
+            }
+        }).unwrap();
+        let j = copy_json(h, l as u32);
+        let n = roe_impress_paste_shape(h, 0, j.as_ptr(), 12.0, 12.0);
+        assert_eq!(n, 3);
+        let pasted = get_shape(h, 3);
+        assert!(pasted.st_cxn.is_none() && pasted.end_cxn.is_none());
+        let orig = get_shape(h, l as u32);
+        assert_eq!(orig.st_cxn, Some((1, 3)));
+        assert_eq!(orig.end_cxn, Some((1, 1)));
+    }
+
+    #[test]
+    fn paste_placeholder_copy_gets_explicit_no_fill() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0);
+        handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &mut e.doc {
+                let sh = p.slides[0].shapes.iter_mut().find(|s| s.id == 1).unwrap();
+                sh.style.fill = None;
+                sh.placeholder = Some(roe_model::impress::PlaceholderInfo {
+                    ph_type: Some("body".to_string()),
+                    index: Some(1),
+                    hint_style: None,
+                });
+            }
+        }).unwrap();
+        let j = copy_json(h, 1);
+        let n = roe_impress_paste_shape(h, 0, j.as_ptr(), 12.0, 12.0);
+        assert_eq!(n, 2);
+        let pasted = get_shape(h, 2);
+        assert!(pasted.placeholder.is_none());
+        assert!(matches!(pasted.style.fill, Some(roe_model::common::FillStyle::None)));
+        // 原件不受影响
+        let orig = get_shape(h, 1);
+        assert!(orig.placeholder.is_some());
+        assert!(orig.style.fill.is_none());
+    }
+
+    #[test]
+    fn paste_non_placeholder_keeps_fill_none() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0);
+        handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &mut e.doc {
+                let sh = p.slides[0].shapes.iter_mut().find(|s| s.id == 1).unwrap();
+                sh.style.fill = None;
+            }
+        }).unwrap();
+        let j = copy_json(h, 1);
+        assert_eq!(roe_impress_paste_shape(h, 0, j.as_ptr(), 12.0, 12.0), 2);
+        assert!(get_shape(h, 2).style.fill.is_none());
+    }
+}
+
 #[cfg(test)]
 mod tests_insert_shape {
     use super::*;
@@ -2140,7 +2451,7 @@ pub extern "C" fn roe_impress_set_shape_style(
     let stroke = cstr_or_empty_v318o(stroke);
     with_shape_mut(handle, slide_idx, shape_id, "roe_impress_set_shape_style", |shape| {
         if fill == "none" {
-            shape.style.fill = None;
+            shape.style.fill = Some(roe_model::common::FillStyle::None);
         } else if !fill.is_empty() {
             let c = parse_hex_rgb_v318o(&fill).ok_or_else(|| format!("非法填充颜色 {fill}"))?;
             shape.style.fill = Some(roe_model::common::FillStyle::Solid(c));
@@ -2445,6 +2756,90 @@ pub extern "C" fn roe_impress_set_slide_background_image(
         None => { set_last_error("roe_impress_set_slide_background_image: 无效句柄".to_string()); false }
         Some(Err(msg)) => { set_last_error(format!("roe_impress_set_slide_background_image: {msg}")); false }
         Some(Ok(())) => true,
+    }
+}
+
+/// v377: 填充 JSON(格式同 rhai set_slide_background)解析为 FillStyle;type=none 返回 Ok(None)。
+/// picture/picture_tiled 需要媒体来源,前台没有,会返回错误;纯色/渐变/图案/纹理可用。
+pub(crate) fn parse_fill_json_v377(json: &str) -> Result<Option<roe_model::common::FillStyle>, String> {
+    match roe_script::impress_api::parse_background_json(json)? {
+        roe_model::common::FillStyle::None => Ok(None),
+        f => Ok(Some(f)),
+    }
+}
+
+/// v377: 按填充 JSON 设置本页背景(solid/gradient/pattern/texture/none)。
+#[no_mangle]
+pub extern "C" fn roe_impress_set_slide_background_json(handle: u64, slide_idx: u32, json: *const c_char) -> bool {
+    let json = cstr_or_empty_v318o(json);
+    let result = handle::with_entry(handle, |entry| {
+        let fill = parse_fill_json_v377(&json)?;
+        let RoeDocument::Impress(pres) = &mut entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        let slide = pres.slides.get_mut(slide_idx as usize)
+            .ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
+        slide.background = fill;
+        Ok(())
+    });
+    match result {
+        None => { set_last_error("roe_impress_set_slide_background_json: 无效句柄".to_string()); false }
+        Some(Err(msg)) => { set_last_error(format!("roe_impress_set_slide_background_json: {msg}")); false }
+        Some(Ok(())) => true,
+    }
+}
+
+/// v377: 按填充 JSON 设置形状填充。仅放行 solid/gradient/pattern/none;
+/// 图片与纹理(PictureTiled)形状渲染未支持,明确报错。
+#[no_mangle]
+pub extern "C" fn roe_impress_set_shape_fill_json(handle: u64, slide_idx: u32, shape_id: u32, json: *const c_char) -> bool {
+    let json = cstr_or_empty_v318o(json);
+    with_shape_mut(handle, slide_idx, shape_id, "roe_impress_set_shape_fill_json", |shape| {
+        let fill = parse_fill_json_v377(&json)?;
+        if matches!(fill, Some(roe_model::common::FillStyle::Picture(_)) | Some(roe_model::common::FillStyle::PictureTiled { .. })) {
+            return Err("形状填充暂不支持图片/纹理".to_string());
+        }
+        // v377d: type:none 在形状上必须是显式无填充 Some(None),
+        // 写成 None 会被渲染层当作"未设置"而套用主题 accent1 浅蓝兜底。
+        shape.style.fill = fill.or(Some(roe_model::common::FillStyle::None));
+        Ok(())
+    }).is_some()
+}
+
+#[cfg(test)]
+mod fill_json_tests_v377 {
+    use super::*;
+    use roe_model::common::FillStyle;
+
+    #[test]
+    fn none_clears() {
+        assert!(parse_fill_json_v377(r#"{"type":"none"}"#).unwrap().is_none());
+    }
+
+    #[test]
+    fn gradient_ok() {
+        let j = r#"{"type":"gradient","kind":"linear","angle":45,"stops":[{"pos":0,"color":{"r":255,"g":0,"b":0}},{"pos":1,"color":{"r":0,"g":0,"b":255}}]}"#;
+        assert!(matches!(parse_fill_json_v377(j).unwrap(), Some(FillStyle::Gradient { .. })));
+    }
+
+    #[test]
+    fn pattern_ok() {
+        let j = r#"{"type":"pattern","preset":"pct5"}"#;
+        assert!(matches!(parse_fill_json_v377(j).unwrap(), Some(FillStyle::Pattern { .. })));
+    }
+
+    #[test]
+    fn texture_ok() {
+        let j = r#"{"type":"texture","name":"denim","tile_scale":0.5}"#;
+        assert!(matches!(parse_fill_json_v377(j).unwrap(), Some(FillStyle::PictureTiled { .. })));
+    }
+
+    #[test]
+    fn bad_inputs_err() {
+        assert!(parse_fill_json_v377("not json").is_err());
+        assert!(parse_fill_json_v377(r#"{"type":"nope"}"#).is_err());
+        assert!(parse_fill_json_v377(r#"{"type":"texture","name":"no_such"}"#).is_err());
+        assert!(parse_fill_json_v377(r#"{"type":"pattern","preset":"no_such"}"#).is_err());
     }
 }
 
@@ -3044,5 +3439,183 @@ mod spacing_tests_v319h {
         assert_eq!(ps[0].space_after, Some(6.0));
         assert_eq!(ps[1].space_after, Some(6.0));
         assert!(apply_para_style_v318y(&mut ps, 0, 0, "spcbef:abc").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod no_fill_tests_v377d {
+    use super::*;
+    use crate::handle::{DocumentEntry, WriterOptions};
+    use roe_model::common::FillStyle;
+    use roe_model::impress::{Presentation, Slide};
+    use std::collections::{HashMap as StdMap, VecDeque};
+    use std::ffi::CString;
+
+    fn make_handle() -> u64 {
+        let pres = Presentation {
+            styles: roe_model::style::StyleRegistry::default(),
+            slide_size: (960.0, 540.0),
+            slides: vec![Slide { layout_idx: None,
+                shapes: vec![],
+                master_idx: None,
+                animation_tree: Default::default(),
+                transition: None,
+                notes: None,
+                background: None,
+                layout_shapes: vec![],
+            }],
+            master_slides: vec![],
+            theme_colors: Default::default(),
+            default_text_style: Default::default(),
+        };
+        handle::insert(DocumentEntry {
+            doc: RoeDocument::Impress(pres),
+            snapshot: None,
+            is_shadow: false,
+            events: VecDeque::new(),
+            animation: StdMap::new(),
+            writer_layout_cache: None,
+            writer_font_registry: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            writer_options: WriterOptions::default(),
+            impress_font_registry: None,
+            writer_parley_font_context: None,
+            calc_engine: None,
+            pending_comment_hits: Vec::new(),
+        })
+    }
+
+    fn fill_of(h: u64, id: u32) -> Option<FillStyle> {
+        handle::with_entry(h, |e| match &e.doc {
+            RoeDocument::Impress(p) => p.slides[0].shapes.iter()
+                .find(|s| s.id == id).and_then(|s| s.style.fill.clone()),
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn set_shape_style_none_is_explicit_no_fill() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        let id = roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0) as u32;
+        let fill = CString::new("none").unwrap();
+        let stroke = CString::new("").unwrap();
+        assert!(roe_impress_set_shape_style(h, 0, id, fill.as_ptr(), stroke.as_ptr(), -1.0));
+        assert!(matches!(fill_of(h, id), Some(FillStyle::None)));
+    }
+
+    #[test]
+    fn set_shape_fill_json_none_is_explicit_no_fill() {
+        let h = make_handle();
+        let rect = CString::new("rect").unwrap();
+        let id = roe_impress_insert_shape(h, 0, rect.as_ptr(), 10.0, 10.0, 100.0, 60.0) as u32;
+        let j = CString::new(r#"{"type":"none"}"#).unwrap();
+        assert!(roe_impress_set_shape_fill_json(h, 0, id, j.as_ptr()));
+        assert!(matches!(fill_of(h, id), Some(FillStyle::None)));
+    }
+}
+
+#[cfg(test)]
+mod handle_tests_v380 {
+    use super::*;
+    use std::collections::VecDeque;
+    use roe_model::impress::{AnimationNode, Presentation, Slide};
+    use roe_model::style::StyleRegistry;
+    use crate::handle::{DocumentEntry, WriterOptions};
+
+    fn make_handle_empty() -> u64 {
+        let pres = Presentation {
+            slide_size: (960.0, 540.0),
+            slides: vec![Slide { layout_idx: None,
+                shapes: vec![],
+                master_idx: None,
+                animation_tree: AnimationNode::default(),
+                transition: None,
+                notes: None,
+                background: None,
+                layout_shapes: vec![],
+            }],
+            master_slides: vec![],
+            styles: StyleRegistry::default(),
+            theme_colors: HashMap::new(),
+            default_text_style: Default::default(),
+        };
+        handle::insert(DocumentEntry {
+            doc: RoeDocument::Impress(pres),
+            snapshot: None,
+            is_shadow: false,
+            events: VecDeque::new(),
+            animation: HashMap::new(),
+            writer_layout_cache: None,
+            writer_font_registry: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            writer_options: WriterOptions::default(),
+            impress_font_registry: None,
+            writer_parley_font_context: None,
+            calc_engine: None,
+            pending_comment_hits: Vec::new(),
+        })
+    }
+
+    fn insert_round_rect(h: u64) -> u32 {
+        let name = std::ffi::CString::new("roundRect").unwrap();
+        let id = roe_impress_insert_shape(h, 0, name.as_ptr(), 10.0, 20.0, 100.0, 100.0);
+        assert!(id >= 0, "insert_shape 失败");
+        id as u32
+    }
+
+    fn handles_json(h: u64, id: u32) -> String {
+        let p = roe_impress_shape_handles(h, 0, id);
+        assert!(!p.is_null(), "shape_handles 返回 null");
+        let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        crate::roe_free_string(p);
+        s
+    }
+
+    fn adj_of(h: u64, name: &str) -> Option<f64> {
+        handle::with_entry(h, |entry| {
+            let RoeDocument::Impress(p) = &entry.doc else { return None };
+            match &p.slides[0].shapes.last()?.geometry {
+                ShapeGeometry::PresetPath(d) => d.adj_overrides.iter().find(|(n, _)| n == name).map(|x| x.1),
+                _ => None,
+            }
+        }).flatten()
+    }
+
+    #[test]
+    fn shape_handle_round_rect_no_rotation() {
+        let h = make_handle_empty();
+        let id = insert_round_rect(h);
+        let js = handles_json(h, id);
+        assert!(js.contains("\"index\":0") && js.contains("\"kind\":\"xy\""), "got {js}");
+        assert!(js.contains("\"x\":26.67,\"y\":20.00"), "默认手柄位置 got {js}");
+        assert!(roe_impress_shape_drag_handle(h, 0, id, 0, 40.0, 20.0));
+        let a = adj_of(h, "adj").expect("adj 应已写入 adj_overrides");
+        assert!((a - 30000.0).abs() < 2.0, "got {a}");
+        let js2 = handles_json(h, id);
+        assert!(js2.contains("\"x\":40.00,\"y\":20.00"), "拖后手柄应跟随 got {js2}");
+    }
+
+    #[test]
+    fn shape_handle_round_rect_rotated_90() {
+        let h = make_handle_empty();
+        let id = insert_round_rect(h);
+        assert!(roe_impress_set_shape_rotation(h, 0, id, 90.0));
+        let js = handles_json(h, id);
+        assert!(js.contains("\"x\":110.00,\"y\":36.67"), "旋转后手柄页面位置 got {js}");
+        assert!(roe_impress_shape_drag_handle(h, 0, id, 0, 110.0, 50.0));
+        let a = adj_of(h, "adj").expect("adj");
+        assert!((a - 30000.0).abs() < 2.0, "got {a}");
+    }
+
+    #[test]
+    fn shape_handle_out_of_range_index_returns_false() {
+        let h = make_handle_empty();
+        let id = insert_round_rect(h);
+        assert!(!roe_impress_shape_drag_handle(h, 0, id, 9, 40.0, 20.0));
+        assert!(adj_of(h, "adj").is_none());
     }
 }

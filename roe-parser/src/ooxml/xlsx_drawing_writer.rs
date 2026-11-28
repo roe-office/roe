@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn shape_writes_geometry_fill_and_text() {
-        let sh = FloatingShape { stroke: None,
+        let sh = FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: roe_model::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
             id: 0,
             x_pt: 1.0,
             y_pt: 2.0,

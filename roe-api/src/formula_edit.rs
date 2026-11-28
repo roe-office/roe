@@ -44,7 +44,7 @@ fn build_formula(latex: &str, font_pt: f32) -> Result<Formula, String> {
             height_pt: h as f32,
             depth_pt: d as f32,
             display_list: dl,
-            needs_vertical_strike: false,
+            needs_vertical_strike: false, base_pt: 0.0,
         })
     }));
     match r {

@@ -481,7 +481,161 @@ fn render_datetime_section(section: &FormatSection, n: f64, date1904: bool) -> S
 }
 
 /// 渲染纯数值 section（0/# 占位符 + 千分位 + 小数点 + 百分号）
+/// v353: 分数格式("# ?/?"、"??/?"、"# ??/??" 等)。分母为 ?/# 占位符时按位数取最大分母,
+/// 选误差最小的 p/q(并列取较小分母)。非分数格式返回 None。固定分母(如 "# ?/8")暂不处理。
+fn render_fraction_section(section: &FormatSection, n: f64, force_negative_sign: bool) -> Option<String> {
+    let t = &section.tokens;
+    let slash = t.iter().position(|x| matches!(x, FormatToken::Literal('/')))?;
+    if slash == 0 || slash + 1 >= t.len() {
+        return None;
+    }
+    let nw = match &t[slash - 1] {
+        FormatToken::QuestionPlaceHolder(w) | FormatToken::HashPlaceHolder(w) | FormatToken::ZeroPlaceHolder(w) => *w,
+        _ => return None,
+    };
+    let dw = match &t[slash + 1] {
+        FormatToken::QuestionPlaceHolder(w) | FormatToken::HashPlaceHolder(w) => *w,
+        _ => return None,
+    };
+    let num_q = matches!(t[slash - 1], FormatToken::QuestionPlaceHolder(_));
+    let den_q = matches!(t[slash + 1], FormatToken::QuestionPlaceHolder(_));
+    let is_ph = |x: &FormatToken| matches!(
+        x,
+        FormatToken::QuestionPlaceHolder(_) | FormatToken::HashPlaceHolder(_) | FormatToken::ZeroPlaceHolder(_)
+    );
+    let lit = |x: &FormatToken| -> Option<String> {
+        match x {
+            FormatToken::Literal(c) | FormatToken::EscapedLiteral(c) | FormatToken::Fill(c) => Some(c.to_string()),
+            FormatToken::QuotedLiteral(q) => Some(q.clone()),
+            FormatToken::Skip(_) => Some(" ".to_string()),
+            _ => None,
+        }
+    };
+    let pre = &t[..slash - 1];
+    let has_int = pre.iter().any(|x| is_ph(x));
+    let int_has_zero = pre.iter().any(|x| matches!(x, FormatToken::ZeroPlaceHolder(_)));
+    let mut prefix = String::new();
+    for x in pre {
+        if is_ph(x) { break; }
+        if let Some(l) = lit(x) { prefix.push_str(&l); }
+    }
+    // 整数占位符与分子之间的字面量(如 # "  "?/? 的两个空格)作为分隔符,没有则默认一个空格
+    let mut mid = String::new();
+    if let Some(k) = pre.iter().rposition(|x| is_ph(x)) {
+        for x in &pre[k + 1..] {
+            if let Some(l) = lit(x) { mid.push_str(&l); }
+        }
+    }
+    let mut suffix = String::new();
+    for x in &t[slash + 2..] {
+        if let Some(l) = lit(x) { suffix.push_str(&l); }
+    }
+
+    let abs = n.abs();
+    if !abs.is_finite() {
+        return None;
+    }
+    let maxd = 10u64.pow(dw.min(5) as u32) - 1;
+    let target = if has_int { abs.fract() } else { abs };
+    let (mut bp, mut bq, mut be) = (0u64, 1u64, f64::MAX);
+    for q in 1..=maxd {
+        let p = (target * q as f64).round();
+        let e = (target - p / q as f64).abs();
+        if e < be - 1e-12 {
+            be = e;
+            bp = p as u64;
+            bq = q;
+        }
+    }
+    let mut ip: u64 = if has_int { abs.trunc() as u64 } else { 0 };
+    if has_int && bp == bq {
+        ip += 1;
+        bp = 0;
+        bq = 1;
+    }
+    let num_s = if num_q { format!("{:>width$}", bp, width = nw) } else { bp.to_string() };
+    let den_s = if den_q { format!("{:<width$}", bq, width = dw) } else { bq.to_string() };
+    let frac = if has_int && bp == 0 {
+        " ".repeat(nw + 1 + dw)
+    } else {
+        format!("{}/{}", num_s, den_s)
+    };
+    let int_s = if has_int {
+        if ip == 0 && bp > 0 && !int_has_zero { String::new() } else { ip.to_string() }
+    } else {
+        String::new()
+    };
+    let sep = if has_int { if mid.is_empty() { " ".to_string() } else { mid } } else { String::new() };
+    let neg = if force_negative_sign { "-" } else { "" };
+    Some(format!("{}{}{}{}{}{}", prefix, neg, int_s, sep, frac, suffix))
+}
+
+/// v354: 数字占位符之间夹字面量的整数格式(如 "00\ 00\ 00"、"(###) ###-####")。
+/// 数字从右往左填入占位符位,字面量留在原位;位数多于占位符时多出的高位并入最左。
+/// 含小数点/千分位/百分号,或占位符之间没有字面量时返回 None,走原逻辑。
+fn render_interleaved_int(section: &FormatSection, n: f64, force_negative_sign: bool) -> Option<String> {
+    let t = &section.tokens;
+    if t.iter().any(|x| matches!(x, FormatToken::DecimalPoint | FormatToken::ThousandsSeparator | FormatToken::Percent)) {
+        return None;
+    }
+    let is_ph = |x: &FormatToken| matches!(x, FormatToken::ZeroPlaceHolder(_) | FormatToken::HashPlaceHolder(_));
+    let first = t.iter().position(|x| is_ph(x))?;
+    let last = t.iter().rposition(|x| is_ph(x))?;
+    let has_mid = t[first..=last].iter().any(|x| matches!(
+        x,
+        FormatToken::Literal(_) | FormatToken::EscapedLiteral(_) | FormatToken::QuotedLiteral(_)
+    ));
+    if !has_mid {
+        return None;
+    }
+    let digits: Vec<char> = format!("{}", n.abs().round() as i64).chars().collect();
+    let mut pos = digits.len();
+    let mut body_rev = String::new();
+    for tok in t[first..=last].iter().rev() {
+        match tok {
+            FormatToken::ZeroPlaceHolder(w) => {
+                for _ in 0..*w {
+                    if pos > 0 { pos -= 1; body_rev.push(digits[pos]); } else { body_rev.push('0'); }
+                }
+            }
+            FormatToken::HashPlaceHolder(w) => {
+                for _ in 0..*w {
+                    if pos > 0 { pos -= 1; body_rev.push(digits[pos]); }
+                }
+            }
+            FormatToken::Literal(c) | FormatToken::EscapedLiteral(c) | FormatToken::Fill(c) => body_rev.push(*c),
+            FormatToken::QuotedLiteral(q) => { for c in q.chars().rev() { body_rev.push(c); } }
+            FormatToken::Skip(_) => body_rev.push(' '),
+            _ => {}
+        }
+    }
+    let mut body: String = digits[..pos].iter().collect();
+    body.extend(body_rev.chars().rev());
+    let lits = |toks: &[FormatToken]| -> String {
+        let mut o = String::new();
+        for tok in toks {
+            match tok {
+                FormatToken::Literal(c) | FormatToken::EscapedLiteral(c) | FormatToken::Fill(c) => o.push(*c),
+                FormatToken::QuotedLiteral(q) => o.push_str(q),
+                FormatToken::Skip(_) => o.push(' '),
+                _ => {}
+            }
+        }
+        o
+    };
+    let sign = if force_negative_sign { "-" } else { "" };
+    Some(format!("{}{}{}{}", lits(&t[..first]), sign, body, lits(&t[last + 1..])))
+}
+
 fn render_number_section(section: &FormatSection, n: f64, force_negative_sign: bool) -> String {
+    // v353: 分数格式优先
+    if let Some(s) = render_fraction_section(section, n, force_negative_sign) {
+        return s;
+    }
+    // v354: 占位符之间夹字面量的整数格式
+    if let Some(s) = render_interleaved_int(section, n, force_negative_sign) {
+        return s;
+    }
     // 若该 section 完全不含数字占位符（0/#/./%），说明这是纯字面量段
     // （如零值段写成 "零" 这种没有 0 占位符的情况），直接拼接所有字面量返回，
     // 不应输出任何数字。
@@ -547,11 +701,23 @@ fn render_number_section(section: &FormatSection, n: f64, force_negative_sign: b
     let value = if has_percent { n * 100.0 } else { n };
     let abs_value = value.abs();
 
-    let int_part = abs_value.trunc() as i64;
+    // v342: 小数点之前的 0 占位符个数,决定整数部分最小位数(如 "KW "00 -> 1 显示 01)
+    let mut int_zeros = 0usize;
+    for t in &section.tokens {
+        match t {
+            FormatToken::DecimalPoint => break,
+            FormatToken::ZeroPlaceHolder(len) => int_zeros += *len,
+            _ => {}
+        }
+    }
+    // v349: 先按小数位数四舍五入再拆分整数/小数,避免整数部分截断与小数进位丢失
+    let round_factor = 10f64.powi(decimals as i32);
+    let rounded_abs = (abs_value * round_factor).round() / round_factor;
+    let int_part = rounded_abs.trunc() as i64;
     let int_str = if has_thousands {
         group_thousands(int_part)
     } else {
-        int_part.to_string()
+        format!("{:0>width$}", int_part, width = int_zeros)
     };
 
     let mut out = String::new();
@@ -561,7 +727,7 @@ fn render_number_section(section: &FormatSection, n: f64, force_negative_sign: b
     out.push_str(&int_str);
 
     if has_decimal_point {
-        let frac = abs_value.fract();
+        let frac = rounded_abs.fract();
         let scaled = (frac * 10f64.powi(decimals as i32)).round() as u64;
         out.push('.');
         out.push_str(&format!("{:0>width$}", scaled, width = decimals));
@@ -665,6 +831,71 @@ pub fn render_text(parsed: &ParsedFormat, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v342: forum 值字段 numFmtId=168 的格式码,110126 应显示为 110,126(填充/空格忽略)。
+    #[test]
+    fn v342_numfmt_pivot_thousands() {
+        let code = r#"_-* #,##0\ _€_-;\-* #,##0\ _€_-;_-* "-"??\ _€_-;_-@_-"#;
+        let pf = parse_format(code);
+        assert_eq!(render_number(&pf, 110126.0, false).text.trim(), "110,126");
+        assert_eq!(render_number(&pf, 298.0, false).text.trim(), "298");
+    }
+
+    /// v342: forum 行字段 numFmtId=165 的格式码,1 应显示为 KW 01。
+    #[test]
+    fn v342_numfmt_pivot_kw_label() {
+        let pf = parse_format(r#""KW "00"#);
+        assert_eq!(render_number(&pf, 1.0, false).text, "KW 01");
+        assert_eq!(render_number(&pf, 12.0, false).text, "KW 12");
+    }
+
+    #[test]
+    fn v353_frac_with_int_part() {
+        let pf = parse_format("# ?/?");
+        assert_eq!(render_number(&pf, 0.25, false).text, " 1/4");
+        assert_eq!(render_number(&pf, 1.5, false).text, "1 1/2");
+        assert_eq!(render_number(&pf, 2.0, false).text, format!("2{}", " ".repeat(4)));
+    }
+
+    #[test]
+    fn v353_frac_improper() {
+        let pf = parse_format("??/?");
+        assert_eq!(render_number(&pf, 7.0, false).text, " 7/1");
+        assert_eq!(render_number(&pf, 0.5, false).text, " 1/2");
+        assert_eq!(render_number(&pf, 16.0, false).text, "16/1");
+    }
+
+    #[test]
+    fn v353_frac_two_digit_denominator() {
+        let pf = parse_format("# ??/??");
+        assert_eq!(render_number(&pf, 0.333, false).text.trim(), "1/3");
+        assert_eq!(render_number(&pf, 3.14159, false).text.trim(), "3 14/99");
+    }
+
+    #[test]
+    fn v353_frac_five_digit_denominator() {
+        let pf = parse_format("# ?????/?????");
+        assert_eq!(render_number(&pf, -std::f64::consts::PI, false).text, "-3 14093/99532");
+    }
+
+    #[test]
+    fn v353_frac_literal_between_int_and_fraction() {
+        let pf = parse_format(r##"#"  "?/?"##);
+        assert_eq!(render_number(&pf, 1.2, false).text, "1  1/5");
+    }
+
+    #[test]
+    fn v353_frac_tdf81939_negative_section() {
+        let pf = parse_format(r#"#\ ?/?;[Red]\-#\ #/#####"#);
+        assert_eq!(render_number(&pf, 25.378, false).text, "25 3/8");
+        assert_eq!(render_number(&pf, -std::f64::consts::PI, false).text, "-3 14093/99532");
+    }
+
+    #[test]
+    fn v353_not_fraction_unchanged() {
+        let pf = parse_format("0.00");
+        assert_eq!(render_number(&pf, 0.25, false).text, "0.25");
+    }
 
     #[test]
     fn test_text_format_on_number() {
@@ -956,5 +1187,37 @@ mod tests {
         let r = render_number(&pf, 99.5, false);
         assert_eq!(r.text, "¥99.50");
         println!("render_currency_prefix ✓");
+    }
+}
+
+#[cfg(test)]
+mod v349_rounding_tests {
+    use super::*;
+    #[test]
+    fn integer_format_rounds_not_truncates() {
+        let pf = parse_format("#,##0;\\-#,##0;0");
+        assert_eq!(render_number(&pf, 51192.75, false).text.trim(), "51,193");
+        assert_eq!(render_number(&pf, 45.85, false).text.trim(), "46");
+        assert_eq!(render_number(&pf, 291.69, false).text.trim(), "292");
+        assert_eq!(render_number(&pf, 51192.25, false).text.trim(), "51,192");
+    }
+    #[test]
+    fn decimal_format_carries_into_integer() {
+        let pf = parse_format("0.00");
+        assert_eq!(render_number(&pf, 1.999, false).text.trim(), "2.00");
+        assert_eq!(render_number(&pf, 0.256, false).text.trim(), "0.26");
+    }
+}
+
+
+#[cfg(test)]
+mod v354_interleave_tests {
+    use super::*;
+    #[test]
+    fn interleaved_literals_between_digits() {
+        let pf = parse_format("00\\ 00\\ 00\\ 00\\ 00");
+        assert_eq!(render_number(&pf, 123456789.0, false).text, "01 23 45 67 89");
+        let pf2 = parse_format("00\\.00\\.00\\.000\\.0");
+        assert_eq!(render_number(&pf2, 123456789.0, false).text, "01.23.45.678.9");
     }
 }

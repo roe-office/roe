@@ -75,6 +75,8 @@ impl<'a> CachedEvaluator<'a> {
         } else {
             format!("={formula}")
         };
+        // ROOT-103 (v329): 数组常量空元素补 0（与 eval_formula 路径一致）
+        let normalized = crate::formula_engine::fill_empty_array_elements(&normalized);
         // 条件格式场景（cfvo/expr）目前只处理 Excel 方言公式（xlsx 来源），
         // ODF 方言支持留给未来真的出现 ODF 条件格式公式场景时再补，
         // 不在本次范围内引入额外分支复杂度。
@@ -103,5 +105,27 @@ impl<'a> FormulaEvaluator for CachedEvaluator<'a> {
         let resolver = SheetResolver::new(workbook, &sheet.name);
         let (value, _deps) = eval_ast_with_resolver_and_cell(resolver, &ast, cell_ctx, anchor_cell);
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ROOT-103 (v329): 条件格式走 CachedEvaluator 解析路径，数组常量空元素也要补 0
+    #[test]
+    fn v329_cached_evaluator_array_with_empty_element() {
+        let wb = Workbook {
+            sheets: vec![],
+            named_ranges: Default::default(),
+            named_formulas: Default::default(),
+            styles: Default::default(),
+            formula_dialect_source: Default::default(),
+        };
+        let sh = Sheet::default();
+        let ev = CachedEvaluator::new(&wb);
+        let r = ev.evaluate("SUM({1,,3})", &wb, &sh, None, None);
+        eprintln!("v329 cached => {:?}", r);
+        assert!(matches!(r, CellValue::Number(n) if (n - 4.0).abs() < 1e-9), "got {:?}", r);
     }
 }

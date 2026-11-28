@@ -1866,7 +1866,7 @@ fn wfml_build(latex: &str, font_pt: f32) -> Result<roe_model::writer::Formula, S
             height_pt: h as f32,
             depth_pt: d as f32,
             display_list: dl,
-            needs_vertical_strike: false,
+            needs_vertical_strike: false, base_pt: 0.0,
         })
     }));
     match r {

@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0-preview.1"
 edition = "2021"
 license = "MIT"
 repository = ""
@@ -40,11 +40,10 @@ base64      = "0.22"
 image       = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # 文本 shaping + BiDi
-cosmic-text = "0.19"
 
 # Parley 迁移（vendored，见 vendor/parley/）+ 渲染管线 swash
 parley = { git = "https://github.com/linebender/parley.git", rev = "78de830e4ef1ab6d3558f92d815ca40f2ab98eaf" }
-swash  = { version = "0.2.6", default-features = false, features = ["scale", "std"] }
+swash  = { version = "0.2.6", default-features = false, features = ["scale", "std", "render"] }
 skrifa = { version = "0.44.0", default-features = false }
 
 # 图形渲染
@@ -107,3 +106,10 @@ tracing     = "0.1"
 # 见 vendor/formualizer-parse/README.md 顶部的修改说明。
 # [patch.crates-io]  # 升级 formualizer 0.10:改用 crates.io 的 parse 3.1.4,vendor 暂留
 # formualizer-parse = { path = "vendor/formualizer-parse" }
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 2

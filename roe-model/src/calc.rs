@@ -493,6 +493,9 @@ pub struct TextRun {
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// v349: run 文字色 #RRGGBB;None=自动色(沿用单元格字色)
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -572,10 +575,29 @@ pub struct FloatingShape {
     /// 边框(线条)样式,None 表示无边框。宽度单位 pt。
     #[serde(default)]
     pub stroke: Option<crate::common::StrokeStyle>,
+    /// bodyPr upright="1":文字不随形状旋转(v324 ROOT-091)
+    #[serde(default)]
+    pub text_upright: bool,
+    /// bodyPr anchor="ctr":文字垂直居中(v324 ROOT-091)
+    #[serde(default)]
+    pub text_anchor_ctr: bool,
+    /// bodyPr lIns/tIns/rIns/bIns,顺序 左、上、右、下,单位 pt(OOXML 缺省 7.2/3.6/7.2/3.6)
+    #[serde(default = "default_text_inset")]
+    pub text_inset: [f32; 4],
+    /// bodyPr vert:0=横排 1=vert(顺时针90度) 2=vert270(逆时针90度)
+    #[serde(default)]
+    pub text_vert: u8,
+    /// cNvPr hidden="1",或所在组(grpSp)被隐藏;渲染层应跳过
+    #[serde(default)]
+    pub hidden: bool,
     /// 形状内文字（a:txBody），复用roe_model::writer::Paragraph（通用段落类型）
     #[serde(default)]
     pub text_content: Vec<Paragraph>,
 }
+
+/// OOXML bodyPr 缺省内边距(左、上、右、下,pt):91440/45720 EMU
+pub const DEFAULT_TEXT_INSET: [f32; 4] = [7.2, 3.6, 7.2, 3.6];
+fn default_text_inset() -> [f32; 4] { DEFAULT_TEXT_INSET }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellRange {
@@ -713,7 +735,12 @@ pub struct ConditionalFormatRule {
     pub kind:       ConditionalFormatKind,
     /// 对应 xlsx cfRule 的 stopIfTrue 属性：命中此规则后是否停止应用后续规则
     pub stop_if_true: bool,
+    /// xlsx cfRule 的 priority(数字小=优先级高);文件未给出时为 u32::MAX
+    #[serde(default = "cf_priority_default")]
+    pub priority: u32,
 }
+
+fn cf_priority_default() -> u32 { u32::MAX }
 
 /// 条件格式规则种类。参考 OOXML CT_CfRule schema 以及 excelize
 /// ConditionalFormatOptions 的字段设计（数据条/色阶/图标集三种可视化类型
@@ -896,6 +923,26 @@ pub struct MergedCell {
 // 透视表元数据
 // ════════════════════════════════════════════════════════════
 
+/// 透视表切片器(只存对象本身:绑定字段 + 位置;筛选状态恒读 PivotMeta.field_filters)。
+/// 所在 sheet = 透视表所在 sheet(第一版限制,跨 sheet 为已记账缺口)。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SlicerDef {
+    pub id: u64,
+    /// 绑定的透视表字段(页/行/列字段)
+    pub field: String,
+    /// None = 用字段名作标题
+    #[serde(default)]
+    pub caption: Option<String>,
+    /// 左上角 + 宽高,pt
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// 仅用于 xlsx 往返,不参与渲染逻辑
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
 /// 透视表字段定义（字段名 + 当前筛选值）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PivotFieldDef {
@@ -1041,6 +1088,10 @@ pub struct PivotMeta {
     pub data_col_start: u32,
     /// 透视表在 sheet 中的绝对起始行（对应 xlsx location ref 左上角，0-indexed）
     pub base_row: u32,
+    /// v354: 筛选区(页字段)起始行(绝对,0-indexed)。载入 xlsx 时 = location 顶部 - 页字段数 - 1;
+    /// 默认 0=从 sheet 第 0 行起排(新建透视表路径,保持现行为)。
+    #[serde(default)]
+    pub filter_row_start: u32,
     /// 透视表在 sheet 中的绝对起始列（对应 xlsx location ref 左上角，0-indexed）
     pub base_col: u32,
     /// 透视表在 sheet 中的绝对结束行（对应 xlsx location ref 右下角，0-indexed，含）
@@ -1073,6 +1124,60 @@ pub struct PivotMeta {
     /// 反向命名是为了让旧构造点与 Default 保持现行为。表格形式恒在组末,不受此开关影响。
     #[serde(default)]
     pub subtotals_bottom: bool,
+    /// v351: 行字段逐层小计关闭掩码,第 k 位=1 表示第 k 层行字段 defaultSubtotal=0(不画该层小计)。
+    /// 默认 0=全开,保持现行为。
+    #[serde(default)]
+    pub row_subtotal_off_mask: u64,
+    /// 重复所有项目标签(Excel fillDownLabels):大纲/紧凑下每一行都写出完整上级标签。默认 false。
+    #[serde(default)]
+    pub repeat_labels: bool,
+    /// v342: 折叠分组导致列字段被截断时,被截掉的表头层数(文件里仍占表头行,需计入 col_header_rows)。默认 0。
+    #[serde(default)]
+    pub header_layers_extra: u32,
+    /// v342: 值字段显示格式码(按值字段顺序);None=沿用旧行为(两位小数)
+    #[serde(default)]
+    pub value_num_fmts: Vec<Option<String>>,
+    /// v342: 行字段(字段名)的数字格式码,如 "KW "00;无条目=按原文本显示
+    #[serde(default)]
+    pub row_field_num_fmts: std::collections::HashMap<String, String>,
+    /// v350: 缓存里标记为日期(sharedItems containsDate=1)的字段名;行/列标签无格式码时按 yyyy/m/d 显示
+    #[serde(default)]
+    pub date_fields: Vec<String>,
+    /// v342: 文件声明的行/列表头角标文案(rowHeaderCaption/colHeaderCaption),None=沿用默认文案
+    #[serde(default)]
+    pub row_header_caption: Option<String>,
+    #[serde(default)]
+    pub col_header_caption: Option<String>,
+    /// v356: 文件声明的值标题文案(dataCaption),None=回退"值"
+    #[serde(default)]
+    pub data_caption: Option<String>,
+    /// v357: 文件声明的总计标题(grandTotalCaption),None=回退"总计"
+    #[serde(default)]
+    pub grand_total_caption: Option<String>,
+    /// v356: 文件声明的 location@firstHeaderRow;None=按 1(有值标题行)处理
+    #[serde(default)]
+    pub first_header_row: Option<u32>,
+    /// v358: 收起(sd="0")且仍显示在列表头里的列字段名,渲染时在其标签前画 ⊞
+    #[serde(default)]
+    pub collapsed_col_fields: Vec<String>,
+    /// v360: 折叠截断前的完整列字段(无截断为空);刷新时据此按收起状态现截
+    #[serde(default)]
+    pub col_fields_full: Vec<String>,
+    /// v360: 全部项收起(sd=0)的分组字段名集合(含被截掉的)
+    #[serde(default)]
+    pub collapsed_fields: Vec<String>,
+    /// v362: 节点级收起覆盖:(是否列方向, 节点路径(外→内标签), 是否收起);无覆盖项时按 collapsed_fields 字段级判定
+    #[serde(default)]
+    pub node_state: Vec<(bool, Vec<String>, bool)>,
+    /// v359: 日期分组字段(quarters/months)的 groupItems 标签;源表里该字段存 1 起的下标,显示时按下标取标签
+    #[serde(default)]
+    pub group_item_labels: std::collections::HashMap<String, Vec<String>>,
+    /// v359: 日期分组派生列定义;刷新时按它给源表补列(源表本身没有这些列)
+    #[serde(default)]
+    pub derived_cols: Vec<PivotDerivedCol>,
+    /// v359: 缓存声明的记录数,刷新时据此在源视图表尾补空白行
+    #[serde(default)]
+    pub cache_record_count: Option<u32>,
     /// 数据区聚合结果表（现场计算，不依赖xlsx静态快照）
     /// key: (行叶子完整路径, 列叶子完整路径, 第几个值字段) -> 聚合值
     /// 小计/总计节点的路径中，对应层级用空字符串占位（约定，后续实现聚合函数时统一遵守）
@@ -1090,6 +1195,10 @@ pub struct PivotMeta {
     /// None 时写出默认 "PivotStyleLight16"。
     #[serde(default)]
     pub style_name: Option<String>,
+    /// v355: 主题调色板(0=lt1 1=dk1 2=lt2 3=dk2 4~9=accent1~6),载入 xlsx 时由 theme 填;空=回退 Office 默认色。
+    /// 透视表内置样式的 theme+tint 颜色据此还原。
+    #[serde(default)]
+    pub theme_palette: Vec<[u8; 3]>,
     /// 透视表名称(如 "数据透视表1"),对应 pivotTableDefinition 的 name。
     /// None 时写出 "PivotTable{n}"。
     #[serde(default)]
@@ -1101,6 +1210,12 @@ pub struct PivotMeta {
     /// 行/列字段排序:(字段名, 是否升序);缺省=默认升序。
     #[serde(default)]
     pub sort: Vec<(String, bool)>,
+    /// 切片器清单(只存对象,不存筛选状态)。
+    #[serde(default)]
+    pub slicers: Vec<SlicerDef>,
+    /// 切片器 id 计数器(单调递增,删除不复用)。
+    #[serde(default)]
+    pub next_slicer_id: u64,
 }
 
 /// 透视表数据区数值矩阵（方案1：现场聚合计算）
@@ -1144,7 +1259,7 @@ impl PivotMeta {
     /// 列表头物理行数
     pub fn col_header_rows(&self) -> u32 {
         let value_layer = if self.value_fields.len() > 1 { 1 } else { 0 };
-        self.col_field_names.len() as u32 + value_layer
+        self.col_field_names.len() as u32 + value_layer + self.header_layers_extra
     }
 
     /// 行表头物理列数
@@ -1543,4 +1658,13 @@ mod pivot_meta_new_fields_tests {
         let m = PivotMeta::default();
         assert!(m.field_filters.is_empty() && m.sort.is_empty());
     }
+}
+
+
+/// v359: 透视表日期分组派生列定义(刷新时据此给源表补列)。base_index 为源区域内的列下标(0 起)。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PivotDerivedCol {
+    pub name: String,
+    pub base_index: usize,
+    pub group_by: String,
 }

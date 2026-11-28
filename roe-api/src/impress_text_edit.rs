@@ -595,7 +595,7 @@ where
     F: FnOnce(&mut roe_impress::slide_renderer::SlideRenderer, &roe_model::impress::Shape, &roe_model::style::StyleRegistry) -> Result<String, String>,
 {
     let r = handle::with_entry(handle, |entry| {
-        let fc = entry.impress_font_registry.take().unwrap_or_else(parley::FontContext::new);
+        let fc = entry.impress_font_registry.take().unwrap_or_else(roe_writer::FontRegistry::build_font_context_with_katex);
         let mut renderer = roe_impress::slide_renderer::SlideRenderer::new_with_fonts(1.0, 1.0, fc);
         let res = (|| {
             let RoeDocument::Impress(pres) = &entry.doc else { return Err("非 Impress 文档".to_string()); };
@@ -957,6 +957,45 @@ pub extern "C" fn roe_impress_is_table(handle: u64, slide_idx: u32, shape_id: u3
             -1
         }
         Some(Ok(b)) => if b { 1 } else { 0 },
+    }
+}
+
+// v381: shape content kind. 0=text/shape, 1=image, 2=table, 3=chart/stat chart, 4=group, 5=other, -1=failure.
+#[no_mangle]
+pub extern "C" fn roe_impress_shape_kind(handle: u64, slide_idx: u32, shape_id: u32) -> i32 {
+    use roe_model::impress::ShapeContent;
+    let r = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &entry.doc else {
+            return Err("not an Impress document".to_string());
+        };
+        let slide = pres
+            .slides
+            .get(slide_idx as usize)
+            .ok_or_else(|| format!("slide_idx={slide_idx} out of range"))?;
+        let shape = slide
+            .shapes
+            .iter()
+            .find(|s| s.id == shape_id)
+            .ok_or_else(|| format!("shape_id={shape_id} not found"))?;
+        Ok(match &shape.content {
+            ShapeContent::Text(_) => 0,
+            ShapeContent::Image(_) => 1,
+            ShapeContent::Table(_) => 2,
+            ShapeContent::Chart(_) | ShapeContent::StatChart(_) => 3,
+            ShapeContent::Group { .. } => 4,
+            _ => 5,
+        })
+    });
+    match r {
+        None => {
+            set_last_error("roe_impress_shape_kind: invalid handle".to_string());
+            -1
+        }
+        Some(Err(msg)) => {
+            set_last_error(format!("roe_impress_shape_kind: {msg}"));
+            -1
+        }
+        Some(Ok(k)) => k,
     }
 }
 

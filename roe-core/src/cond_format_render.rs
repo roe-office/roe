@@ -18,6 +18,8 @@ use crate::formula_hook::{eval_as_f64, FormulaEvaluator};
 fn cell_as_f64(val: &CellValue) -> Option<f64> {
     match val {
         CellValue::Number(n) => Some(*n),
+        // v332 ROOT-126: 公式格取缓存值
+        CellValue::Formula { cached, .. } => cell_as_f64(cached),
         _ => None,
     }
 }
@@ -388,7 +390,9 @@ pub fn render_databar_and_colorscale(
     let mut paint = Paint::default();
     paint.anti_alias = false;
 
-    for rule in &sheet.cond_formats {
+    // v332 ROOT-126: cond_formats 按 priority 升序存放(数字小=优先级高),
+    // 反向遍历让优先级高的后画、覆盖优先级低的(Excel/WPS 语义)。
+    for rule in sheet.cond_formats.iter().rev() {
         let r1 = rule.range.start.0;
         let c1 = rule.range.start.1;
         let r2 = rule.range.end.0;
@@ -637,6 +641,15 @@ mod tests {
     // ROOT-009部分修复(v123)：验证colorscale_pick_color对退化场景
     // （min==mid==max，单一数据点/数据全部相同）的处理，对齐LOK
     // tdf#155321修复行为：应选中max颜色（最高档），而不是min颜色。
+    // v332 ROOT-126(tdf105272): 公式格的缓存值也应参与数据条/色阶
+    #[test]
+    fn v332_cell_as_f64_reads_formula_cached() {
+        let v = CellValue::Formula { source: "=SUM(B4:D4)".into(), cached: Box::new(CellValue::Number(33.0)) };
+        assert_eq!(cell_as_f64(&v), Some(33.0));
+        let t = CellValue::Formula { source: "=A1".into(), cached: Box::new(CellValue::Text("x".into())) };
+        assert_eq!(cell_as_f64(&t), None);
+    }
+
     #[test]
     fn test_colorscale_pick_color_degenerate_single_value() {
         let red = [0xF8, 0x69, 0x6B];

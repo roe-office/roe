@@ -933,7 +933,9 @@ impl PptxParser {
                 resolved_background = Some(own_bg);
             }
 
-            let shapes = parse_slide_xml_shapes(&path, &strip_chartex_fallback(&xml), &image_map, &chart_map, &effective_theme_colors, &effective_clr_map, &layout_candidates, &master_candidates, &default_text_style, &effective_theme_line_widths, &effective_theme_line_color_mods, &effective_theme_fill_styles, resolved_master_text_styles.as_ref())?;
+            let (math_xml, math_omml) = super::pptx_math::extract_math(&strip_chartex_fallback(&xml));
+            let mut shapes = parse_slide_xml_shapes(&path, &math_xml, &image_map, &chart_map, &effective_theme_colors, &effective_clr_map, &layout_candidates, &master_candidates, &default_text_style, &effective_theme_line_widths, &effective_theme_line_color_mods, &effective_theme_fill_styles, resolved_master_text_styles.as_ref())?;
+            super::pptx_math::apply_math(&mut shapes, &math_omml);
 
             // PROOT-MASTER-LAYOUT-DEDUP: master 里的装饰形状（如Group 6整体）
             // 如果 layout 自己也定义了同 id 的顶层形状，说明 layout 重新设计/覆盖了
@@ -3400,6 +3402,11 @@ fn parse_slide_xml_shapes(
                                 if let Some(c) = style_fill_color {
                                     raw.fill = Some(FillStyle::Solid(c));
                                 }
+                            }
+                            // v383: spPr 没写任何填充、没有 <p:style><a:fillRef>、非占位符 => 无填充。
+                            // 否则渲染层会套 accent1 半透明兜底(tdf129372 公式文本框蓝底)。
+                            if raw.fill.is_none() && raw.grad_raw.is_none() && raw.fill_ref_idx.is_none() && raw.ph.is_none() {
+                                raw.fill = Some(FillStyle::None);
                             }
                             if raw.stroke.is_none() && !raw.ln_no_fill {
                                 if let Some(mut c) = style_line_color {

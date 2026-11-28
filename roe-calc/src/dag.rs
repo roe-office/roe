@@ -152,6 +152,16 @@ impl FormulaDAG {
         }
     }
 
+    /// 标脏矩形内"已在图中"的节点及其后继;不新建节点(清空区间用)。
+    pub fn mark_dirty_in_rect(&mut self, sheet: u32, r1: u32, c1: u32, r2: u32, c2: u32) {
+        let hits: Vec<CellId> = self.cell_to_node.keys().copied()
+            .filter(|id| id.sheet == sheet && id.row >= r1 && id.row <= r2 && id.col >= c1 && id.col <= c2)
+            .collect();
+        for id in hits {
+            self.mark_dirty(id);
+        }
+    }
+
     /// 标脏：把 cell 及其所有后继（传递依赖）都标为 dirty
     pub fn mark_dirty(&mut self, id: CellId) {
         use petgraph::visit::Bfs;
@@ -251,4 +261,41 @@ impl FormulaDAG {
 
 impl Default for FormulaDAG {
     fn default() -> Self { Self::new() }
+}
+
+#[cfg(test)]
+mod rect_dirty_tests {
+    use super::*;
+
+    fn clean(d: &mut FormulaDAG) {
+        let idxs: Vec<_> = d.graph.node_indices().collect();
+        for nx in idxs { d.graph[nx].dirty = false; }
+    }
+
+    #[test]
+    fn rect_marks_existing_dependents_without_new_nodes() {
+        let mut d = FormulaDAG::new();
+        let b2 = CellId::new(0, 1, 1);
+        let e1 = CellId::new(0, 0, 4);
+        d.add_dependency(b2, e1);
+        clean(&mut d);
+        let before = d.graph.node_count();
+        d.mark_dirty_in_rect(0, 0, 1, 100000, 1);
+        assert_eq!(d.graph.node_count(), before, "不应新建节点");
+        let e1_idx = d.get_or_insert(e1);
+        assert!(d.graph[e1_idx].dirty, "B2 在矩形内,依赖它的 E1 应被标脏");
+    }
+
+    #[test]
+    fn rect_outside_marks_nothing() {
+        let mut d = FormulaDAG::new();
+        let b2 = CellId::new(0, 1, 1);
+        let e1 = CellId::new(0, 0, 4);
+        d.add_dependency(b2, e1);
+        clean(&mut d);
+        d.mark_dirty_in_rect(0, 0, 2, 10, 3);
+        d.mark_dirty_in_rect(1, 0, 0, 10, 10);
+        let e1_idx = d.get_or_insert(e1);
+        assert!(!d.graph[e1_idx].dirty);
+    }
 }

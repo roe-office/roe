@@ -26,7 +26,7 @@ fn new_image_and_shape_roundtrip() {
         width_pt: 120.0, height_pt: 80.0, x_pt: 30.0, y_pt: 40.0,
         rot: 0.0, hidden: false,
     });
-    s.floating_shapes.push(FloatingShape { stroke: None,
+    s.floating_shapes.push(FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: roe_model::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
         id: 0,
         x_pt: 200.0, y_pt: 60.0, width_pt: 90.0, height_pt: 50.0,
         rot: 0.0, flip_v: false,

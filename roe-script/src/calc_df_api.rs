@@ -175,6 +175,38 @@ fn get_lf() -> Result<LazyFrame, String> {
     })
 }
 
+/// 工作区虚拟路径(/inputs/ /exports/ /media/)落成临时真实文件(v355)。
+/// 背景:无头 Agent 的脚本里 df_load_file("/inputs/x.xlsx") 过去直接当宿主机路径,
+/// 必然"系统找不到指定的路径"。读取经 MediaAssetSource(cap-std 沙箱,防 ../ 穿越),
+/// 这里只负责落盘给 calamine/polars(它们只吃物理路径)。
+/// 返回 (实际路径, 需要事后删除的临时文件)。未绑定 media_source 时原样返回,行为不变。
+/// 首版整文件读入内存,超大 CSV 有一次内存峰值;要流式需给 trait 加"返回已打开 File"。
+fn materialize_virtual(path: &str) -> Result<(String, Option<std::path::PathBuf>), String> {
+    let p = path.trim();
+    let is_virtual = ["/inputs/", "/exports/", "/media/"].iter().any(|x| p.starts_with(x));
+    if !is_virtual {
+        return Ok((path.to_string(), None));
+    }
+    let Some(r) = crate::media_context::with_media(|s| s.read_media(p)) else {
+        return Ok((path.to_string(), None));
+    };
+    let bytes = r.map_err(|e| format!("无法读取 {p}: {e}"))?;
+    let ext: String = std::path::Path::new(p)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.chars().filter(|c| c.is_ascii_alphanumeric()).collect())
+        .unwrap_or_default();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "roe_vf_{}_{}.{}", std::process::id(), nanos, if ext.is_empty() { "bin" } else { ext.as_str() }
+    ));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写临时文件失败: {e}"))?;
+    Ok((tmp.to_string_lossy().to_string(), Some(tmp)))
+}
+
 fn set_lf(lf: LazyFrame) {
     WORKING_DF.with(|c| *c.borrow_mut() = Some(lf));
 }
@@ -231,7 +263,6 @@ pub fn register_readonly(engine: &mut Engine) {
     engine.register_fn("df_load_csv", |_p: String, _d: String, _h: bool| -> String { MSG.to_string() });
     engine.register_fn("df_load_csv_cached", |_p: String, _d: String, _h: bool| -> String { MSG.to_string() });
     engine.register_fn("df_load_parquet", |_p: String| -> String { MSG.to_string() });
-    engine.register_fn("df_load_parquet_dir", |_p: String| -> String { MSG.to_string() });
     engine.register_fn("df_save_as", |_n: String| -> String { MSG.to_string() });
     engine.register_fn("df_drop_dataset", |_n: String| -> String { MSG.to_string() });
     engine.register_fn("df_to_sheet", |_n: String| -> i64 { -1 });
@@ -315,8 +346,15 @@ pub fn register(engine: &mut Engine) {
 
     // df_load_file(path) -> "ok" | "err:..."
     // 直接从外部 xlsx/xls/ods 文件载入第一个 sheet（calamine 旁路，不进内存模型）
+    // v355:支持工作区虚拟路径(/inputs/ 等),见 materialize_virtual。
     engine.register_fn("df_load_file", |path: String| -> String {
-        match roe_polars_bridge::df_from_xlsx_file(&path) {
+        let (real, tmp) = match materialize_virtual(&path) {
+            Ok(x) => x,
+            Err(e) => return format!("err:{e}"),
+        };
+        let res = roe_polars_bridge::df_from_xlsx_file(&real);
+        if let Some(t) = tmp { let _ = std::fs::remove_file(t); }
+        match res {
             Ok(df) => { set_lf(df.lazy()); "ok".to_string() }
             Err(e) => format!("err:{e}"),
         }
@@ -327,7 +365,13 @@ pub fn register(engine: &mut Engine) {
     // delimiter 传空串表示自动探测;编码自动识别(UTF-8/BOM/UTF-16/GBK)。
     engine.register_fn("df_load_csv", |path: String, delimiter: String, has_header: bool| -> String {
         let d = delimiter.chars().next();
-        match roe_polars_bridge::df_from_csv_file(&path, d, has_header) {
+        let (real, tmp) = match materialize_virtual(&path) {
+            Ok(x) => x,
+            Err(e) => return format!("err:{e}"),
+        };
+        let res = roe_polars_bridge::df_from_csv_file(&real, d, has_header);
+        if let Some(t) = tmp { let _ = std::fs::remove_file(t); }
+        match res {
             Ok(df) => { set_lf(df.lazy()); "ok".to_string() }
             Err(e) => format!("err:{e}"),
         }
@@ -352,15 +396,6 @@ pub fn register(engine: &mut Engine) {
     // 惰性扫描单个 parquet 文件,WORKING_DF 为 LazyFrame,不物化全表。
     engine.register_fn("df_load_parquet", |path: String| -> String {
         match roe_polars_bridge::scan_parquet_file(&path) {
-            Ok(lf) => { set_lf(lf); "ok".to_string() }
-            Err(e) => format!("err:{e}"),
-        }
-    });
-
-    // df_load_parquet_dir(path) -> "ok" | "err:..."
-    // path 可为文件或目录,可带 file: 前缀(Hive LOCATION)。目录取直接子文件(跳过 .crc/_SUCCESS)合并。
-    engine.register_fn("df_load_parquet_dir", |path: String| -> String {
-        match roe_polars_bridge::scan_parquet_dir(&path) {
             Ok(lf) => { set_lf(lf); "ok".to_string() }
             Err(e) => format!("err:{e}"),
         }
@@ -679,6 +714,59 @@ pub fn register(engine: &mut Engine) {
         match got {
             Some(ds) => { set_lf(ds.to_lazy()); "ok".to_string() }
             None => format!("err:数据集\"{}\"不存在", name),
+        }
+    });
+
+    // df_concat(names_json) -> "ok" | "err:..."  严格纵向合并多个数据集,结果成为工作 DataFrame。
+    // 严格:列名与顺序、类型必须与第一个数据集完全一致,否则报错并指出数据集与列。
+    engine.register_fn("df_concat", |names_json: String| -> String {
+        let names: Vec<String> = match serde_json::from_str(&names_json) {
+            Ok(v) => v,
+            Err(e) => return format!("err:df_concat 参数须为数据集名的 JSON 数组: {e}"),
+        };
+        if names.len() < 2 {
+            return "err:df_concat 至少需要 2 个数据集".to_string();
+        }
+        let got = match with_ds(|d| {
+            names.iter().map(|n| d.get(n.trim()).cloned().ok_or_else(|| n.clone())).collect::<Vec<_>>()
+        }) {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        let mut lfs: Vec<LazyFrame> = Vec::new();
+        for (g, n) in got.into_iter().zip(names.iter()) {
+            match g {
+                Ok(ds) => lfs.push(ds.to_lazy()),
+                Err(_) => return format!("err:数据集\"{}\"不存在", n),
+            }
+        }
+        let mut base: Vec<(String, String)> = Vec::new();
+        for (i, lf) in lfs.iter().enumerate() {
+            let schema = match lf.clone().collect_schema() {
+                Ok(s) => s,
+                Err(e) => return format!("err:读取数据集\"{}\"的列信息失败: {}", names[i], e),
+            };
+            let cur: Vec<(String, String)> =
+                schema.iter().map(|(n, t)| (n.to_string(), format!("{:?}", t))).collect();
+            if i == 0 {
+                base = cur;
+                continue;
+            }
+            if cur.len() != base.len() {
+                return format!("err:数据集\"{}\"有 {} 列,与\"{}\"的 {} 列不一致", names[i], cur.len(), names[0], base.len());
+            }
+            for (k, (b, c)) in base.iter().zip(cur.iter()).enumerate() {
+                if b.0 != c.0 {
+                    return format!("err:数据集\"{}\"第 {} 列名为\"{}\",应为\"{}\"(与\"{}\"一致)", names[i], k + 1, c.0, b.0, names[0]);
+                }
+                if b.1 != c.1 {
+                    return format!("err:数据集\"{}\"的列\"{}\"类型为 {},与\"{}\"的 {} 不一致", names[i], c.0, c.1, names[0], b.1);
+                }
+            }
+        }
+        match polars::prelude::concat(lfs, polars::prelude::UnionArgs::default()) {
+            Ok(lf) => { set_lf(lf); "ok".to_string() }
+            Err(e) => format!("err:合并失败: {e}"),
         }
     });
 
@@ -1568,55 +1656,6 @@ mod datasets_tests {
     }
 
     #[test]
-    fn parquet_load_hive_warehouse_t_pq() {
-        let home = match std::env::var("HOME") { Ok(h) => h, Err(_) => return };
-        let p = format!("{home}/smalldata-lab/hive-warehouse/polars_test.db/t_pq/000000_0");
-        if !std::path::Path::new(&p).exists() { return; } // 非本机环境跳过
-        let e = eng();
-        let script = format!(r#"df_load_parquet("{}")"#, p);
-        assert_eq!(e.eval::<String>(&script).unwrap(), "ok");
-        let info = e.eval::<String>("df_info()").unwrap();
-        for c in ["id", "name", "amount"] { assert!(info.contains(c), "{info}"); }
-        let df = collect_lf().unwrap();
-        assert_eq!(df.height(), 3);
-        println!("{info}\n{df}");
-        let bad = e.eval::<String>(r#"df_load_parquet("/nonexistent/x.parquet")"#).unwrap();
-        assert!(bad.starts_with("err:"), "{bad}");
-        unbind_workbook_df();
-    }
-
-    #[test]
-    fn parquet_dir_hive_location_and_multi_file() {
-        let home = match std::env::var("HOME") { Ok(h) => h, Err(_) => return };
-        let dir = format!("{home}/smalldata-lab/hive-warehouse/polars_test.db/t_pq");
-        let f = format!("{dir}/000000_0");
-        if !std::path::Path::new(&f).exists() { return; }
-        let e = eng();
-        // 1) Hive LOCATION 原样(file: 前缀 + 目录,目录里有 .crc)
-        let s1 = format!(r#"df_load_parquet_dir("file:{}")"#, dir);
-        assert_eq!(e.eval::<String>(&s1).unwrap(), "ok");
-        assert_eq!(collect_lf().unwrap().height(), 3);
-        // 2) 临时目录:两份数据 + .crc + _SUCCESS => 6 行
-        let tmp = std::env::temp_dir().join(format!("roe_pqdir_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::copy(&f, tmp.join("000000_0")).unwrap();
-        std::fs::copy(&f, tmp.join("000001_0")).unwrap();
-        std::fs::write(tmp.join(".000000_0.crc"), b"junk").unwrap();
-        std::fs::write(tmp.join("_SUCCESS"), b"").unwrap();
-        let s2 = format!(r#"df_load_parquet_dir("{}")"#, tmp.to_string_lossy());
-        assert_eq!(e.eval::<String>(&s2).unwrap(), "ok");
-        assert_eq!(collect_lf().unwrap().height(), 6);
-        // 3) 错误路径
-        let bad = e.eval::<String>(r#"df_load_parquet_dir("hdfs://nn/x")"#).unwrap();
-        assert!(bad.starts_with("err:"), "{bad}");
-        let bad2 = e.eval::<String>(r#"df_load_parquet_dir("/nonexistent_dir_xyz")"#).unwrap();
-        assert!(bad2.starts_with("err:"), "{bad2}");
-        let _ = std::fs::remove_dir_all(&tmp);
-        unbind_workbook_df();
-    }
-
-    #[test]
     fn dataset_survives_unbind_and_df_use_restores() {
         clear_datasets();
         let e = eng();
@@ -1640,6 +1679,64 @@ mod datasets_tests {
         assert_eq!(e.eval::<String>(r#"df_drop_dataset("t2")"#).unwrap(), "ok");
         assert!(e.eval::<String>(r#"df_use("t2")"#).unwrap().starts_with("err:"));
         assert!(e.eval::<String>(r#"df_save_as("  ")"#).unwrap().starts_with("err:"));
+    }
+
+    fn put_ds(name: &str, df: DataFrame) {
+        TEST_DS.with(|s| { s.borrow_mut().insert(name.to_string(), Dataset::Mem(df)); });
+    }
+
+    fn str_df(col: &str, vals: &[&str]) -> DataFrame {
+        DataFrame::new(vals.len(), vec![polars::prelude::Column::new(col.into(), vals)]).unwrap()
+    }
+
+    #[test]
+    fn concat_keeps_leading_zero_text() {
+        clear_datasets();
+        let e = eng();
+        put_ds("c1", str_df("id", &["00123", "b"]));
+        put_ds("c2", str_df("id", &["c", "00456"]));
+        assert_eq!(e.eval::<String>(r#"df_concat("[\"c1\",\"c2\"]")"#).unwrap(), "ok");
+        let df = collect_lf().unwrap();
+        assert_eq!(df.height(), 4);
+        let col = df.column("id").unwrap().str().unwrap();
+        assert_eq!(col.get(0), Some("00123"));
+        assert_eq!(col.get(3), Some("00456"));
+        clear_datasets();
+    }
+
+    #[test]
+    fn concat_rejects_column_name_mismatch() {
+        clear_datasets();
+        let e = eng();
+        put_ds("m1", str_df("id", &["a"]));
+        put_ds("m2", str_df("name", &["b"]));
+        let r = e.eval::<String>(r#"df_concat("[\"m1\",\"m2\"]")"#).unwrap();
+        assert!(r.starts_with("err:") && r.contains("m2") && r.contains("name"), "{r}");
+        clear_datasets();
+    }
+
+    #[test]
+    fn concat_rejects_type_mismatch() {
+        clear_datasets();
+        let e = eng();
+        put_ds("t1", str_df("id", &["a"]));
+        let ints = DataFrame::new(1, vec![polars::prelude::Column::new("id".into(), &[1i64])]).unwrap();
+        put_ds("t2", ints);
+        let r = e.eval::<String>(r#"df_concat("[\"t1\",\"t2\"]")"#).unwrap();
+        assert!(r.starts_with("err:") && r.contains("类型"), "{r}");
+        clear_datasets();
+    }
+
+    #[test]
+    fn concat_rejects_missing_and_bad_args() {
+        clear_datasets();
+        let e = eng();
+        put_ds("x1", str_df("id", &["a"]));
+        let r = e.eval::<String>(r#"df_concat("[\"x1\",\"nope\"]")"#).unwrap();
+        assert!(r.starts_with("err:") && r.contains("nope"), "{r}");
+        assert!(e.eval::<String>(r#"df_concat("[\"x1\"]")"#).unwrap().starts_with("err:"));
+        assert!(e.eval::<String>(r#"df_concat("not json")"#).unwrap().starts_with("err:"));
+        clear_datasets();
     }
 
     #[test]

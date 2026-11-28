@@ -1063,7 +1063,7 @@ pub extern "C" fn roe_render_impress_viewport(
             let slide = &presentation.slides[i];
             let runtime_ref = entry.animation.get(&i).map(|s| &s.runtime);
             let font_context = entry.impress_font_registry.take()
-                .unwrap_or_else(parley::FontContext::new);
+                .unwrap_or_else(roe_writer::FontRegistry::build_font_context_with_katex);
             let mut renderer = SlideRenderer::new_with_fonts(slide_w, slide_h, font_context);
             let slide_result = renderer.render_slide(
                 slide,

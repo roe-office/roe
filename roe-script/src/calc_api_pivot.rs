@@ -96,6 +96,29 @@ pub(crate) fn set_sort_impl(
     Ok(pts)
 }
 
+/// 设置透视表的单个开关。目前只支持 repeat_labels(重复所有项目标签,仅大纲形式生效)。
+/// value_json 为 true/false。未知 key 报错并列出允许值。
+pub(crate) fn set_option_impl(
+    wb: &mut Workbook,
+    sheet_idx: i64,
+    key: &str,
+    value_json: &str,
+) -> Result<Vec<(u32, u32)>, String> {
+    let idx = check_idx("pivot_set_option", sheet_idx)?;
+    let on: bool = serde_json::from_str(value_json)
+        .map_err(|_| format!("pivot_set_option: value 必须是 true 或 false,收到 {value_json}"))?;
+    match key {
+        "repeat_labels" => {
+            let mut pts = pivot_corners(wb, idx);
+            roe_polars_bridge::pivot_set_repeat_labels_in_place(wb, idx, on)
+                .map_err(|e| format!("pivot_set_option: {e}"))?;
+            pts.extend(pivot_corners(wb, idx));
+            Ok(pts)
+        }
+        _ => Err(format!("pivot_set_option: 未知 key {key}(目前只支持 repeat_labels)")),
+    }
+}
+
 fn check_new_sheet_name(wb: &Workbook, name: &str) -> Result<String, String> {
     let name = name.trim().to_string();
     if name.is_empty() { return Err("sheet 名不能为空".into()); }
@@ -154,4 +177,65 @@ pub(crate) fn create_impl(
     }
     roe_polars_bridge::pivot_sheet_into_workbook_v2(wb, src, &cfg, name)
         .map_err(|e| format!("pivot_create: {e}"))
+}
+
+// ───────────── 切片器(v373):Workbook 级薄封装,逻辑在 roe-polars-bridge ─────────────
+
+pub(crate) fn slicer_insert_impl(
+    wb: &mut Workbook, sheet_idx: i64, field: &str, x: f64, y: f64, w: f64, h: f64,
+) -> Result<u64, String> {
+    let idx = check_idx("slicer_insert", sheet_idx)?;
+    roe_polars_bridge::slicer_insert(wb, idx, field, x as f32, y as f32, w as f32, h as f32)
+        .map_err(|e| format!("slicer_insert: {e}"))
+}
+
+pub(crate) fn slicer_list_impl(wb: &Workbook, sheet_idx: i64) -> Result<String, String> {
+    let idx = check_idx("slicer_list", sheet_idx)?;
+    roe_polars_bridge::slicer_list_json(wb, idx).map_err(|e| format!("slicer_list: {e}"))
+}
+
+pub(crate) fn slicer_items_impl(wb: &Workbook, sheet_idx: i64, id: i64) -> Result<String, String> {
+    let idx = check_idx("slicer_items", sheet_idx)?;
+    if id < 0 { return Err(format!("slicer_items: id={id} 非法")); }
+    roe_polars_bridge::slicer_items_json(wb, idx, id as u64).map_err(|e| format!("slicer_items: {e}"))
+}
+
+/// 设置选中集(空数组=全选);只有它会改变透视结果,返回需要标脏的角点。
+pub(crate) fn slicer_set_selection_impl(
+    wb: &mut Workbook, sheet_idx: i64, id: i64, values_json: &str,
+) -> Result<Vec<(u32, u32)>, String> {
+    let idx = check_idx("slicer_set_selection", sheet_idx)?;
+    if id < 0 { return Err(format!("slicer_set_selection: id={id} 非法")); }
+    let values: Vec<String> = serde_json::from_str(values_json)
+        .map_err(|e| format!("slicer_set_selection: values_json 须为字符串数组: {e}"))?;
+    let mut pts = pivot_corners(wb, idx);
+    roe_polars_bridge::slicer_set_selection(wb, idx, id as u64, values)
+        .map_err(|e| format!("slicer_set_selection: {e}"))?;
+    pts.extend(pivot_corners(wb, idx));
+    Ok(pts)
+}
+
+pub(crate) fn slicer_set_rect_impl(
+    wb: &mut Workbook, sheet_idx: i64, id: i64, x: f64, y: f64, w: f64, h: f64,
+) -> Result<(), String> {
+    let idx = check_idx("slicer_set_rect", sheet_idx)?;
+    if id < 0 { return Err(format!("slicer_set_rect: id={id} 非法")); }
+    if !(w > 0.0 && h > 0.0) { return Err("slicer_set_rect: w/h 必须 > 0".to_string()); }
+    roe_polars_bridge::slicer_set_rect(wb, idx, id as u64, x as f32, y as f32, w as f32, h as f32)
+        .map_err(|e| format!("slicer_set_rect: {e}"))
+}
+
+pub(crate) fn slicer_set_caption_impl(
+    wb: &mut Workbook, sheet_idx: i64, id: i64, caption: &str,
+) -> Result<(), String> {
+    let idx = check_idx("slicer_set_caption", sheet_idx)?;
+    if id < 0 { return Err(format!("slicer_set_caption: id={id} 非法")); }
+    roe_polars_bridge::slicer_set_caption(wb, idx, id as u64, Some(caption.to_string()))
+        .map_err(|e| format!("slicer_set_caption: {e}"))
+}
+
+pub(crate) fn slicer_delete_impl(wb: &mut Workbook, sheet_idx: i64, id: i64) -> Result<(), String> {
+    let idx = check_idx("slicer_delete", sheet_idx)?;
+    if id < 0 { return Err(format!("slicer_delete: id={id} 非法")); }
+    roe_polars_bridge::slicer_delete(wb, idx, id as u64).map_err(|e| format!("slicer_delete: {e}"))
 }

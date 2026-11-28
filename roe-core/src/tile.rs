@@ -5,6 +5,11 @@ pub use crate::tile_geometry::*;
 pub use crate::tile_render_helpers::*;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
+/// v360: 透视表 ⊞/⊟ 图标边长(像素)。画法与前台命中必须同一公式。
+pub fn pivot_icon_size(cell_h: f32) -> f32 {
+    (cell_h - 2.0).min(16.0).max(9.0)
+}
+
 pub struct CalcTileRenderer<'a> {
     pub workbook: &'a roe_model::calc::Workbook,
     pub config:   CalcRenderConfig,
@@ -68,6 +73,69 @@ impl<'a> CalcTileRenderer<'a> {
 
 }
 
+
+/// 透视表角落标题文字。Compact(紧凑)布局下,行/列字段标题格显示"行标签"/"列标签"
+/// (与 Excel 一致);其它布局显示字段名本身。is_row=true 为行方向,idx 为该方向字段序号。
+/// 暂不做 i18n(仓库内现有"总计""值"等也是直接写死中文)。
+/// v342: 透视表值字段数字文本。文件声明了格式码就按格式渲染(去掉填充空格),否则保持旧行为(两位小数)。
+fn pivot_value_text(pivot: &roe_model::calc::PivotMeta, value_idx: usize, val: f64) -> String {
+    match pivot.value_num_fmts.get(value_idx).and_then(|o| o.as_deref()) {
+        Some(code) => cell_value_to_text_fmt(&roe_model::calc::CellValue::Number(val), Some(code), false).trim().to_string(),
+        None => pivot_general_number_text(val),
+    }
+}
+
+/// v343: 透视表值的"常规"数字文本(文件未声明格式时,与 WPS/Excel 一致):
+/// 整数不带小数点;小数最多 9 位并去尾零(v350: 与 Office365/LibreOffice 一致)(吸收浮点累加误差,如 0.1+0.2 -> 0.3)。
+fn pivot_general_number_text(val: f64) -> String {
+    if val.fract() == 0.0 && val.abs() < 1e15 {
+        return format!("{}", val as i64);
+    }
+    let t = format!("{:.9}", val);
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    if t.is_empty() || t == "-" || t == "-0" { "0".to_string() } else { t.to_string() }
+}
+
+/// v342: 行标签文本。该层行字段声明了数字格式码且标签可解析为数字时按格式渲染(如 "KW "00: 1 -> KW 01),否则原样。
+fn pivot_row_label_text(pivot: &roe_model::calc::PivotMeta, depth: u32, value: &str) -> String {
+    if let Some(t) = pivot_group_label(pivot, false, depth, value) { return t; }
+    let code = pivot.row_field_names.get(depth as usize).and_then(|n| pivot.row_field_num_fmts.get(n));
+    // v350: 日期字段且无自带格式码 -> 默认 yyyy/m/d
+    if code.is_none() {
+        let is_date = pivot.row_field_names.get(depth as usize).map_or(false, |n| pivot.date_fields.contains(n));
+        if is_date {
+            if let Ok(n) = value.trim().parse::<f64>() {
+                return cell_value_to_text_fmt(&roe_model::calc::CellValue::Number(n), Some("yyyy/m/d"), false).trim().to_string();
+            }
+        }
+    }
+    match (code, value.trim().parse::<f64>().ok()) {
+        (Some(code), Some(n)) => cell_value_to_text_fmt(&roe_model::calc::CellValue::Number(n), Some(code.as_str()), false).trim().to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// v359: 日期分组字段(季度/月份)的值是 1 起的下标,按缓存 groupItems 换成标签;非分组字段返回 None。
+fn pivot_group_label(pivot: &roe_model::calc::PivotMeta, is_col: bool, depth: u32, value: &str) -> Option<String> {
+    let names = if is_col { &pivot.col_field_names } else { &pivot.row_field_names };
+    let labels = pivot.group_item_labels.get(names.get(depth as usize)?)?;
+    let i = value.trim().parse::<usize>().ok()?;
+    labels.get(i).cloned()
+}
+
+fn pivot_corner_label(
+    layout: roe_model::calc::PivotLayoutMode,
+    name: &str,
+    idx: usize,
+    is_row: bool,
+    caption: Option<&str>,
+) -> String {
+    if layout == roe_model::calc::PivotLayoutMode::Compact && idx == 0 {
+        if let Some(c) = caption { return c.to_string(); }
+        return if is_row { "行标签" } else { "列标签" }.to_string();
+    }
+    name.to_string()
+}
 
 // ROOT-005修复(v126)：从paint_tile内pivot分支的局部闭包提取为独立函数，
 // 供render_sheet_preview（普通表格autoFilter按钮）和paint_tile（pivot字段按钮）
@@ -471,7 +539,7 @@ impl<'a> CalcTileRenderer<'a> {
         // render_sheet_preview升级到render_viewport_into时cond_formats渲染逻辑没有一并迁移。
         {
             let mut cf_paint = tiny_skia::Paint::default();
-            for rule in &sheet.cond_formats {
+            for rule in sheet.cond_formats.iter().rev() {
                 let (condition, format) = match &rule.kind {
                     roe_model::calc::ConditionalFormatKind::CellFormat { condition, format } => (condition, format),
                     _ => continue,
@@ -635,8 +703,15 @@ impl<'a> CalcTileRenderer<'a> {
             paint.set_color_rgba8(bg[0], bg[1], bg[2], bg[3]);
             let x = col_x_px(sheet, col_idx, cfg) + 1.0;
             let y = row_y_px(sheet, row_idx, cfg) + 1.0;
-            let w = (col_width_at_px(sheet, col_idx, cfg) - 2.0).max(0.0);
-            let h = (row_height_at_px(sheet, row_idx, cfg) - 2.0).max(0.0);
+            let mg_anchor = sheet.merged_cells.iter().find(|m| m.r1 == row_idx && m.c1 == col_idx);
+            let w = match mg_anchor {
+                Some(m) => ((m.c1..=m.c2).map(|c| col_width_at_px(sheet, c, cfg)).sum::<f32>() - 2.0).max(0.0),
+                None => (col_width_at_px(sheet, col_idx, cfg) - 2.0).max(0.0),
+            };
+            let h = match mg_anchor {
+                Some(m) => ((m.r1..=m.r2).map(|r| row_height_at_px(sheet, r, cfg)).sum::<f32>() - 2.0).max(0.0),
+                None => (row_height_at_px(sheet, row_idx, cfg) - 2.0).max(0.0),
+            };
             if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
                 let path = tiny_skia::PathBuilder::from_rect(rect);
                 pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tx, None);
@@ -655,7 +730,10 @@ impl<'a> CalcTileRenderer<'a> {
                         if sheet.row_hidden.get(row_idx as usize).copied().unwrap_or(false) {
                             continue;
                         }
-                        if sheet.col_hidden.get(col_idx as usize).copied().unwrap_or(false) {
+                        let hidden_anchor_merge = sheet.merged_cells.iter().any(|m|
+                            m.r1 == row_idx && m.c1 == col_idx && m.c2 > m.c1
+                            && (m.c1..=m.c2).any(|c| !sheet.col_hidden.get(c as usize).copied().unwrap_or(false)));
+                        if sheet.col_hidden.get(col_idx as usize).copied().unwrap_or(false) && !hidden_anchor_merge {
                             continue;
                         }
                         if let Some((r1, c1, r2, c2)) = pivot_cells_rect {
@@ -720,12 +798,32 @@ impl<'a> CalcTileRenderer<'a> {
                                         && row_idx >= rule.range.start.0 && row_idx <= rule.range.end.0
                                         && col_idx >= rule.range.start.1 && col_idx <= rule.range.end.1
                                 });
-                                if !covered_by_databar_or_colorscale {
+                                // v346: 命中且带背景色的普通条件格式(cellIs/expression 等 CellFormat)
+                                // 同样优先于单元格自身底色,否则红底被后画的底色盖住。
+                                let covered_by_cf_cell_bg = sheet.cond_formats.iter().any(|rule| {
+                                    match &rule.kind {
+                                        roe_model::calc::ConditionalFormatKind::CellFormat { condition, format } => {
+                                            format.bg_color.is_some()
+                                                && row_idx >= rule.range.start.0 && row_idx <= rule.range.end.0
+                                                && col_idx >= rule.range.start.1 && col_idx <= rule.range.end.1
+                                                && cond_matches_ctx(val, condition, Some(sheet), Some(self.workbook), self.formula_evaluator.as_deref(), Some((row_idx, col_idx)), Some(rule.range.start))
+                                        }
+                                        _ => false,
+                                    }
+                                });
+                                if !covered_by_databar_or_colorscale && !covered_by_cf_cell_bg {
                                 cell_bg_paint.set_color_rgba8(bg[0], bg[1], bg[2], bg[3]);
                                 let x = col_x_px(sheet, col_idx, cfg) + 1.0;
                                 let y = row_y_px(sheet, row_idx, cfg) + 1.0;
-                                let w = (col_width_at_px(sheet, col_idx, cfg) - 2.0).max(0.0);
-                                let h = (row_height_at_px(sheet, row_idx, cfg) - 2.0).max(0.0);
+                                let mg_anchor = sheet.merged_cells.iter().find(|m| m.r1 == row_idx && m.c1 == col_idx);
+                                let w = match mg_anchor {
+                                    Some(m) => ((m.c1..=m.c2).map(|c| col_width_at_px(sheet, c, cfg)).sum::<f32>() - 2.0).max(0.0),
+                                    None => (col_width_at_px(sheet, col_idx, cfg) - 2.0).max(0.0),
+                                };
+                                let h = match mg_anchor {
+                                    Some(m) => ((m.r1..=m.r2).map(|r| row_height_at_px(sheet, r, cfg)).sum::<f32>() - 2.0).max(0.0),
+                                    None => (row_height_at_px(sheet, row_idx, cfg) - 2.0).max(0.0),
+                                };
                                 if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
                                     let path = tiny_skia::PathBuilder::from_rect(rect);
                                     pixmap.fill_path(&path, &cell_bg_paint, tiny_skia::FillRule::Winding, tx, None);
@@ -758,7 +856,7 @@ impl<'a> CalcTileRenderer<'a> {
                                 }
                             })
                             .or_else(|| sheet.cell_formats.get(&(row_idx, col_idx)).and_then(|f| f.num_format.as_deref()));
-                        let text = cell_value_to_text_fmt(val, num_fmt, sheet.date1904);
+                        let (text, numfmt_color) = crate::tile_render_helpers::cell_value_to_text_fmt_color(val, num_fmt, sheet.date1904);
                         if text.is_empty() { continue; }
                         let merge = sheet.merged_cells.iter().find(|mc|
                             row_idx >= mc.r1 && row_idx <= mc.r2 &&
@@ -863,10 +961,27 @@ impl<'a> CalcTileRenderer<'a> {
                             .or_else(|| cf.and_then(|f| f.fg_color.as_deref()).and_then(parse_hex_color).map(|c| [c[0], c[1], c[2]]))
                             .or_else(|| tstyle.as_ref().and_then(|t| t.fg))
                             .unwrap_or([0x20, 0x20, 0x20]);
-                        // 粗体：同样从render_sheet_preview迁移而来，此前viewport路径
+                        // v354: 数字格式分段颜色([Red] 等)覆盖字体色
+                          let text_color = numfmt_color.as_deref().and_then(crate::tile_render_helpers::numfmt_color_rgb).unwrap_or(text_color);
+                          // 粗体：同样从render_sheet_preview迁移而来，此前viewport路径
                         // 固定传false，导致cell_formats.bold=true的单元格前台不显示粗体。
-                        let bold = cf.and_then(|f| f.bold).unwrap_or_else(|| tstyle.as_ref().map_or(false, |t| t.bold));
-                        let italic = cf.and_then(|f| f.italic).unwrap_or(false);
+                        // v354: 条件格式命中时优先取 dxf 的粗体/斜体(tdf166413)
+                        let cf_bool = |pick: &dyn Fn(&roe_model::calc::CellFormat) -> Option<bool>| -> Option<bool> {
+                            sheet.cond_formats.iter().find_map(|rule| {
+                                let (condition, format) = match &rule.kind {
+                                    roe_model::calc::ConditionalFormatKind::CellFormat { condition, format } => (condition, format),
+                                    _ => return None,
+                                };
+                                if row_idx >= rule.range.start.0 && row_idx <= rule.range.end.0 &&
+                                   col_idx >= rule.range.start.1 && col_idx <= rule.range.end.1 &&
+                                   cond_matches_ctx(&sheet.cells.get(row_idx, col_idx), condition, Some(sheet), Some(self.workbook), self.formula_evaluator.as_deref(), Some((row_idx, col_idx)), Some(rule.range.start))
+                                {
+                                    pick(format)
+                                } else { None }
+                            })
+                        };
+                        let bold = cf_bool(&|f| f.bold).or_else(|| cf.and_then(|f| f.bold)).unwrap_or_else(|| tstyle.as_ref().map_or(false, |t| t.bold));
+                        let italic = cf_bool(&|f| f.italic).or_else(|| cf.and_then(|f| f.italic)).unwrap_or(false);
                         let underline = cf.and_then(|f| f.underline).unwrap_or(false);
                         // ROOT-078: 单元格是sharedStrings富文本（多run混合格式，
                         // 目前仅支持strikethrough）时，走独立的draw_cell_rich_text
@@ -911,6 +1026,8 @@ impl<'a> CalcTileRenderer<'a> {
                                 inner = &**cached;
                             }
                             match inner {
+                                roe_model::calc::CellValue::Number(_)
+                                    if num_fmt.map_or(false, |f| f.trim() == "@") => "",
                                 roe_model::calc::CellValue::Number(_) => "right",
                                 roe_model::calc::CellValue::Bool(_)
                                 | roe_model::calc::CellValue::Error(_) => "center",
@@ -1127,6 +1244,34 @@ impl<'a> CalcTileRenderer<'a> {
             );
         }
 
+        // v356: 页字段行样式底色,必须在页字段按钮/文字之前铺,否则会盖住文字
+        if let Some(pivot) = &sheet.pivot {
+            let nf = pivot.filter_fields.len() as u32;
+            if nf > 0 {
+                if let Some(rgb) = roe_model::excel_table_styles::pivot_style_fill(
+                    pivot.style_name.as_deref().unwrap_or(""), &pivot.theme_palette) {
+                    let mut p = tiny_skia::Paint::default();
+                    p.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+                    for r in pivot.filter_row_start..pivot.filter_row_start + nf {
+                        if r < row_start || r >= row_end { continue; }
+                        if sheet.row_hidden.get(r as usize).copied().unwrap_or(false) { continue; }
+                        for c in pivot.base_col..=pivot.base_col + 1 {
+                            if c < col_start || c >= col_end { continue; }
+                            if sheet.col_hidden.get(c as usize).copied().unwrap_or(false) { continue; }
+                            let x = col_x_px(sheet, c, cfg) + 1.0;
+                            let y = row_y_px(sheet, r, cfg) + 1.0;
+                            let w = (col_width_at_px(sheet, c, cfg) - 2.0).max(0.0);
+                            let h = (row_height_at_px(sheet, r, cfg) - 2.0).max(0.0);
+                            if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+                                let path = tiny_skia::PathBuilder::from_rect(rect);
+                                pixmap.fill_path(&path, &p, tiny_skia::FillRule::Winding, tx, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 数据透视表筛选字段下拉按钮
         // ROOT-051修复：改为调用共用函数draw_field_dropdown_btn，此前手写的
         // 按钮绘制用纯scale（不含PT_TO_PX）而"(全部)"文字用scale*PT_TO_PX，
@@ -1136,7 +1281,7 @@ impl<'a> CalcTileRenderer<'a> {
         // 显示，即使selected_values非空也不反映筛选状态）。
         if let Some(pivot) = &sheet.pivot {
             for (fi, _ff) in pivot.filter_fields.iter().enumerate() {
-                let cell_row = fi as u32; // 筛选字段固定从sheet第0行开始往下排，与base_row无关
+                let cell_row = pivot.filter_row_start + fi as u32; // v354: 筛选区起始行(新建路径为0,载入文件为 location 顶部-页字段数-1)
                 let cell_col = pivot.base_col + 1; // 筛选值所在列（角落列右边一列）
                 if cell_row < row_start || cell_row >= row_end { continue; }
                 if cell_col < col_start || cell_col >= col_end { continue; }
@@ -1193,6 +1338,47 @@ impl<'a> CalcTileRenderer<'a> {
         if let Some(pivot) = &sheet.pivot {
             let mut pivot = pivot.clone();
             pivot.compute_spans();
+
+            // v355: 透视表内置样式底色(目前仅 PivotStyleLight16):列表头区与总计行。
+            // 颜色 = 文件主题色板 + tint;样式名不认识则不画(保持原有透明设计)。
+            let pv_style_fill = roe_model::excel_table_styles::pivot_style_fill(
+                pivot.style_name.as_deref().unwrap_or(""), &pivot.theme_palette);
+            // 样式底色的右边界列:数据列数(无列字段时=值字段数) + 横向总计列
+            let pv_right_col: u32 = {
+                let n_values = pivot.value_fields.len().max(1) as u32;
+                let span: u32 = pivot.col_tree.children.iter().map(|c| c.cached_span).sum();
+                let data_cols = if span == 0 { n_values } else { span };
+                let has_col = !pivot.col_field_names.is_empty();
+                let extra = if has_col && pivot.col_grand_totals { n_values } else { 0 };
+                pivot.base_col + pivot.data_col_start + data_cols + extra - 1
+            };
+            let pv_fill_band = |pixmap: &mut tiny_skia::PixmapMut, r1: u32, r2: u32, c1: u32, c2: u32, rgb: [u8; 3]| {
+                let mut p = tiny_skia::Paint::default();
+                p.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+                for r in r1.max(row_start)..=r2.min(row_end.saturating_sub(1)) {
+                    if sheet.row_hidden.get(r as usize).copied().unwrap_or(false) { continue; }
+                    for c in c1.max(col_start)..=c2.min(col_end.saturating_sub(1)) {
+                        if sheet.col_hidden.get(c as usize).copied().unwrap_or(false) { continue; }
+                        let x = col_x_px(sheet, c, cfg) + 1.0;
+                        let y = row_y_px(sheet, r, cfg) + 1.0;
+                        let w = (col_width_at_px(sheet, c, cfg) - 2.0).max(0.0);
+                        let h = (row_height_at_px(sheet, r, cfg) - 2.0).max(0.0);
+                        if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+                            let path = tiny_skia::PathBuilder::from_rect(rect);
+                            pixmap.fill_path(&path, &p, tiny_skia::FillRule::Winding, tx, None);
+                        }
+                    }
+                }
+            };
+            if let Some(rgb) = pv_style_fill {
+                // v356: data_row_start 含页字段行数(pivot_test: 页字段2+表头3=5),
+                // 列表头区 = base_row+页字段数 .. base_row+data_row_start-1;页字段行另铺 A:B 两列
+                let nf = pivot.filter_fields.len() as u32;
+                if pivot.data_row_start > nf {
+                    pv_fill_band(&mut pixmap, pivot.base_row + nf, pivot.base_row + pivot.data_row_start - 1,
+                        pivot.base_col, pv_right_col, rgb);
+                }
+            }
 
             // 颜色常量
             // v151更正：此前注释"临时透明，排查坐标问题"已过时——不加背景色是既定设计决定，非待修bug。
@@ -1258,9 +1444,18 @@ impl<'a> CalcTileRenderer<'a> {
                         // 边框（外框）
                         // 文字（非小计节点才显示）
                         let col_text_single: String = if item.node.is_subtotal {
-                            roe_model::pivot_layout::subtotal_label(&item.node.value, None)
+                            roe_model::pivot_layout::subtotal_label(&pivot_group_label(&pivot, true, item.depth as u32, &item.node.value).unwrap_or_else(|| item.node.value.clone()), None)
+                        } else if item.node.value.is_empty() {
+                            // v350: 空白列项显示 (空白),与行标签一致(value 本身不改,查值路径不受影响)
+                            "(空白)".to_string()
                         } else {
-                            item.node.value.clone()
+                            // v350: 日期字段列标签按 yyyy/m/d 显示
+                            let fname = pivot.col_field_names.get(item.depth as usize);
+                            match (fname.map_or(false, |n| pivot.date_fields.contains(n)), item.node.value.trim().parse::<f64>().ok()) {
+                                _ if pivot_group_label(&pivot, true, item.depth as u32, &item.node.value).is_some() => pivot_group_label(&pivot, true, item.depth as u32, &item.node.value).unwrap_or_default(),
+                                (true, Some(n)) => cell_value_to_text_fmt(&roe_model::calc::CellValue::Number(n), Some("yyyy/m/d"), false).trim().to_string(),
+                                _ => item.node.value.clone(),
+                            }
                         };
                         let multi_sub = item.node.is_subtotal
                             && pivot.value_fields.len() > 1
@@ -1268,7 +1463,7 @@ impl<'a> CalcTileRenderer<'a> {
                         if multi_sub {
                             if !item.node.value.is_empty() {
                                 for (vidx, vf) in pivot.value_fields.iter().enumerate() {
-                                    let lbl = roe_model::pivot_layout::subtotal_label(&item.node.value, Some(&vf.name));
+                                    let lbl = roe_model::pivot_layout::subtotal_label(&pivot_group_label(&pivot, true, item.depth as u32, &item.node.value).unwrap_or_else(|| item.node.value.clone()), Some(&vf.name));
                                     let lx = col_x(sheet, sheet_col_start + vidx as u32, cfg);
                                     let ly = row_y(sheet, sheet_row, cfg);
                                     let lw = col_width_at(sheet, sheet_col_start + vidx as u32, cfg);
@@ -1283,12 +1478,49 @@ impl<'a> CalcTileRenderer<'a> {
                                     );
                                 }
                             }
-                        } else if !item.node.value.is_empty() {
+                        } else if !item.node.value.is_empty() || !item.node.is_subtotal {
                             let text_cell_x = col_x(sheet, sheet_col_start, cfg);
                             let text_cell_y = row_y(sheet, sheet_row, cfg);
                             let text_avail_w: f32 = (0..item.node.cached_span)
                                 .map(|k| col_width_at(sheet, sheet_col_start + k, cfg))
                                 .sum();
+                            // v358: 收起的列字段在标签前画 ⊞,展开且有下层的画 ⊟(只展示,不可点),文字右移
+                            let col_is_collapsed = !item.node.is_subtotal
+                                && pivot.col_field_names.get(item.depth as usize).map_or(false, |n| match pivot.node_state.iter().find(|(c, q, _)| *c && *q == item.path) { Some((_, _, s)) => *s, None => pivot.collapsed_col_fields.contains(n) });
+                            let col_is_expanded = !col_is_collapsed && !item.node.is_subtotal
+                                && item.node.children.iter().any(|c| !c.is_subtotal);
+                            let (text_cell_x, text_avail_w) = if col_is_collapsed || col_is_expanded
+                            {
+                                let s = pivot_icon_size(ph);
+                                let bx = px + 3.0;
+                                let by = py + (ph - s) / 2.0;
+                                let mut bp = tiny_skia::Paint::default();
+                                bp.set_color_rgba8(0x80, 0x80, 0x80, 0xff);
+                                let st = tiny_skia::Stroke { width: 1.0, ..Default::default() };
+                                if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, s, s) {
+                                    let mut wp = tiny_skia::Paint::default();
+                                    wp.set_color_rgba8(0xff, 0xff, 0xff, 0xff);
+                                    pixmap.fill_rect(r, &wp, tiny_skia::Transform::identity(), None);
+                                    pixmap.stroke_path(&tiny_skia::PathBuilder::from_rect(r), &bp, &st, tiny_skia::Transform::identity(), None);
+                                }
+                                let mut pb = tiny_skia::PathBuilder::new();
+                                pb.move_to(bx + 3.0, by + s / 2.0);
+                                pb.line_to(bx + s - 3.0, by + s / 2.0);
+                                if col_is_collapsed {
+                                    pb.move_to(bx + s / 2.0, by + 3.0);
+                                    pb.line_to(bx + s / 2.0, by + s - 3.0);
+                                }
+                                if let Some(path) = pb.finish() {
+                                    pixmap.stroke_path(&path, &bp, &st, tiny_skia::Transform::identity(), None);
+                                }
+                                // 像素 -> 文字坐标单位,按首列单元格宽度换算
+                                let first_px_w = cell_rect_px(sheet_row, sheet_col_start).map(|r| r.2).unwrap_or(1.0).max(1.0);
+                                let unit_per_px = col_width_at(sheet, sheet_col_start, cfg) / first_px_w;
+                                let shift = (s + 6.0) * unit_per_px;
+                                (text_cell_x + shift, (text_avail_w - shift).max(1.0))
+                            } else {
+                                (text_cell_x, text_avail_w)
+                            };
                             let text_cell_h = row_height_at(sheet, sheet_row, cfg);
                             draw_cell_text(
                                 &mut self.font_context, &mut self.layout_context, &mut pixmap,
@@ -1368,6 +1600,10 @@ impl<'a> CalcTileRenderer<'a> {
                     }
                     // 小计在下时,带小计子节点的上级行不取值(其值由组末小计行展示,避免重复)
                     let skip_data = is_outline && !inline_subtotal && item.node.children.iter().any(|c| c.is_subtotal);
+                    // v351: 该层 defaultSubtotal=0(掩码位=1)时,有子节点的组标题行不取值(Excel 缓存里这些行数值为空)
+                    let level_sub_off = is_outline && !item.node.is_subtotal && !item.node.children.is_empty()
+                        && item.depth < 64 && ((pivot.row_subtotal_off_mask >> item.depth) & 1) == 1;
+                    let skip_data = skip_data || level_sub_off;
                     if !skip_data {
                         row_leaf_paths.insert(item.row_offset, lp);
                     }
@@ -1403,12 +1639,12 @@ impl<'a> CalcTileRenderer<'a> {
                             if item.node.value.is_empty() {
                                 String::new()
                             } else {
-                                roe_model::pivot_layout::subtotal_label(&item.node.value, None)
+                                roe_model::pivot_layout::subtotal_label(&pivot_group_label(&pivot, false, item.depth as u32, &item.node.value).unwrap_or_else(|| item.node.value.clone()), None)
                             }
                         } else if item.node.value.is_empty() {
                             "(空白)".to_string()
                         } else {
-                            item.node.value.clone()
+                            pivot_row_label_text(&pivot, item.depth, &item.node.value)
                         };
                         let display_owned: String = if is_compact && item.depth > 0 && !display_owned.is_empty() {
                             format!("{}{}", "  ".repeat(item.depth as usize), display_owned)
@@ -1420,6 +1656,42 @@ impl<'a> CalcTileRenderer<'a> {
                             let text_cell_x = col_x(sheet, sheet_col, cfg);
                             let text_cell_y = row_y(sheet, sheet_row_start, cfg);
                             let text_avail_w = col_width_at(sheet, sheet_col, cfg);
+                            // v358 c: 大纲布局下有子项的外层行标签前画 ⊟(展开态,只展示不可点),文字右移
+                            let row_is_collapsed = !item.node.is_subtotal
+                                && (item.depth as usize) + 1 < pivot.row_field_names.len()
+                                && pivot.node_state.iter().any(|(c, q, s)| !*c && *q == item.path && *s);
+                            let row_is_expanded = !row_is_collapsed && !item.node.is_subtotal
+                                && item.node.children.iter().any(|c| !c.is_subtotal);
+                            let (text_cell_x, text_avail_w) = if row_is_collapsed || row_is_expanded
+                            {
+                                let sz = pivot_icon_size(total_h);
+                                let bx = px + 3.0;
+                                let by = py + (total_h - sz) / 2.0;
+                                let mut bp = tiny_skia::Paint::default();
+                                bp.set_color_rgba8(0x80, 0x80, 0x80, 0xff);
+                                let stk = tiny_skia::Stroke { width: 1.0, ..Default::default() };
+                                if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, sz, sz) {
+                                    let mut wp = tiny_skia::Paint::default();
+                                    wp.set_color_rgba8(0xff, 0xff, 0xff, 0xff);
+                                    pixmap.fill_rect(r, &wp, tiny_skia::Transform::identity(), None);
+                                    pixmap.stroke_path(&tiny_skia::PathBuilder::from_rect(r), &bp, &stk, tiny_skia::Transform::identity(), None);
+                                }
+                                let mut pb = tiny_skia::PathBuilder::new();
+                                pb.move_to(bx + 3.0, by + sz / 2.0);
+                                pb.line_to(bx + sz - 3.0, by + sz / 2.0);
+                                if row_is_collapsed {
+                                    pb.move_to(bx + sz / 2.0, by + 3.0);
+                                    pb.line_to(bx + sz / 2.0, by + sz - 3.0);
+                                }
+                                if let Some(path) = pb.finish() {
+                                    pixmap.stroke_path(&path, &bp, &stk, tiny_skia::Transform::identity(), None);
+                                }
+                                let unit_per_px = text_avail_w / pw.max(1.0);
+                                let shift = (sz + 6.0) * unit_per_px;
+                                (text_cell_x + shift, (text_avail_w - shift).max(1.0))
+                            } else {
+                                (text_cell_x, text_avail_w)
+                            };
                             let text_cell_h: f32 = (0..label_rows)
                                 .map(|k| row_height_at(sheet, sheet_row_start + k, cfg))
                                 .sum();
@@ -1430,6 +1702,27 @@ impl<'a> CalcTileRenderer<'a> {
                                 10.0,
                                 "Carlito",
                                 "", "", text_avail_w,
+                            );
+                        }
+                    }
+                    // v336 ROOT-142g: 重复所有项目标签——把祖先各层标签画到本行对应列(不加粗)
+                    if pivot.repeat_labels && is_outline && !is_compact {
+                        let anc_n = (item.depth as usize).min(item.path.len());
+                        for (lvl, seg) in item.path.iter().take(anc_n).enumerate() {
+                            if seg.is_empty() { continue; }
+                            let anc_col = pivot.base_col + lvl as u32;
+                            if cell_rect_px(sheet_row_start, anc_col).is_none() { continue; }
+                            let ax = col_x(sheet, anc_col, cfg);
+                            let ay = row_y(sheet, sheet_row_start, cfg);
+                            let aw = col_width_at(sheet, anc_col, cfg);
+                            let ah = row_height_at(sheet, sheet_row_start, cfg);
+                            draw_cell_text(
+                                &mut self.font_context, &mut self.layout_context, &mut pixmap,
+                                seg, ax, ay, aw, ah,
+                                scroll_x_pt / PT_TO_PX, scroll_y_pt / PT_TO_PX, header_col_w_pt * scale, header_row_h_pt * scale, scale * PT_TO_PX, scale,[0x20, 0x20, 0x20], false, false,
+                                10.0,
+                                "Carlito",
+                                "", "", aw,
                             );
                         }
                     }
@@ -1493,7 +1786,7 @@ impl<'a> CalcTileRenderer<'a> {
                                 let text_cell_y = row_y(sheet, sheet_row, cfg);
                                 let text_avail_w = col_width_at(sheet, sheet_col, cfg);
                                 let text_cell_h = row_height_at(sheet, sheet_row, cfg);
-                                let text = format!("{:.2}", val);
+                                let text = pivot_value_text(&pivot, value_idx as usize, val);
                                 let is_sum_cell = row_path.iter().any(|x| x.is_empty()) || col_path.iter().any(|x| x.is_empty()) || row_path.is_empty() && !row_leaf_paths.is_empty() || col_path.is_empty() && !col_leaf_paths.is_empty();
                                 draw_cell_text(
                                     &mut self.font_context, &mut self.layout_context, &mut pixmap,
@@ -1533,7 +1826,13 @@ impl<'a> CalcTileRenderer<'a> {
                     pivot.base_col + pivot.data_col_start + max_col_offset + n_values
                 };
 
-                let total_label = "总计";
+                let total_label: &str = pivot.grand_total_caption.as_deref().unwrap_or("总计");
+                // v355: 总计行样式底色(PivotStyleLight16 的 totalRow)
+                if let Some(rgb) = pv_style_fill {
+                    if has_row && pivot.row_grand_totals {
+                        pv_fill_band(&mut pixmap, grand_total_row, grand_total_row, pivot.base_col, pv_right_col, rgb);
+                    }
+                }
 
                 // ── 横向总计（RowTotal，最右一列）：有col字段时显示（数据横向罗列），受 col_grand_totals 控制 ──
                 if has_col && pivot.col_grand_totals {
@@ -1547,7 +1846,7 @@ impl<'a> CalcTileRenderer<'a> {
                             let text_avail_w = col_width_at(sheet, sheet_col, cfg);
                             let text_cell_h = row_height_at(sheet, label_row, cfg);
                             let label_text = if n_values > 1 {
-                                format!("{}-{}", total_label, pivot.value_fields[value_idx as usize].name)
+                                format!("{} {}", total_label, pivot.value_fields[value_idx as usize].name)
                             } else {
                                 total_label.to_string()
                             };
@@ -1579,7 +1878,7 @@ impl<'a> CalcTileRenderer<'a> {
                                     let text_cell_y = row_y(sheet, sheet_row, cfg);
                                     let text_avail_w = col_width_at(sheet, sheet_col, cfg);
                                     let text_cell_h = row_height_at(sheet, sheet_row, cfg);
-                                    let text = format!("{:.2}", val);
+                                    let text = pivot_value_text(&pivot, value_idx as usize, val);
                                     draw_cell_text(
                                         &mut self.font_context, &mut self.layout_context, &mut pixmap,
                                         &text, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
@@ -1632,7 +1931,7 @@ impl<'a> CalcTileRenderer<'a> {
                                     let text_cell_y = row_y(sheet, sheet_row, cfg);
                                     let text_avail_w = col_width_at(sheet, sheet_col, cfg);
                                     let text_cell_h = row_height_at(sheet, sheet_row, cfg);
-                                    let text = format!("{:.2}", val);
+                                    let text = pivot_value_text(&pivot, value_idx as usize, val);
                                     draw_cell_text(
                                         &mut self.font_context, &mut self.layout_context, &mut pixmap,
                                         &text, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
@@ -1667,7 +1966,7 @@ impl<'a> CalcTileRenderer<'a> {
                                     let text_cell_y = row_y(sheet, sheet_row, cfg);
                                     let text_avail_w = col_width_at(sheet, sheet_col, cfg);
                                     let text_cell_h = row_height_at(sheet, sheet_row, cfg);
-                                    let text = format!("{:.2}", val);
+                                    let text = pivot_value_text(&pivot, value_idx as usize, val);
                                     draw_cell_text(
                                         &mut self.font_context, &mut self.layout_context, &mut pixmap,
                                         &text, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
@@ -1711,7 +2010,7 @@ impl<'a> CalcTileRenderer<'a> {
                     let text_cell_h = row_height_at(sheet, label_row, cfg);
                     draw_cell_text(
                         &mut self.font_context, &mut self.layout_context, &mut pixmap,
-                        name, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
+                        &pivot_corner_label(pivot.layout_mode, name, i, true, pivot.row_header_caption.as_deref()), text_cell_x, text_cell_y, text_avail_w, text_cell_h,
                         scroll_x_pt / PT_TO_PX, scroll_y_pt / PT_TO_PX, header_col_w_pt * scale, header_row_h_pt * scale, scale * PT_TO_PX, scale,corner_label_paint, false, false,
                         10.0,
                         "Carlito",
@@ -1731,7 +2030,7 @@ impl<'a> CalcTileRenderer<'a> {
                     let text_cell_h = row_height_at(sheet, label_row, cfg);
                     draw_cell_text(
                         &mut self.font_context, &mut self.layout_context, &mut pixmap,
-                        name, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
+                        &pivot_corner_label(pivot.layout_mode, name, i, false, pivot.col_header_caption.as_deref()), text_cell_x, text_cell_y, text_avail_w, text_cell_h,
                         scroll_x_pt / PT_TO_PX, scroll_y_pt / PT_TO_PX, header_col_w_pt * scale, header_row_h_pt * scale, scale * PT_TO_PX, scale,corner_label_paint, false, false,
                         10.0,
                         "Carlito",
@@ -1758,6 +2057,29 @@ impl<'a> CalcTileRenderer<'a> {
                         "", "", text_avail_w,
                     );
                 }
+            }
+        }
+
+        // v356: 值字段在列方向且无列字段(colFields 仅 x=-2):表头区第一行、数据区首列画值标题(dataCaption,粗体)
+        if let Some(pivot) = &sheet.pivot {
+            if pivot.col_field_names.is_empty() && pivot.value_fields.len() > 1 && !pivot.data_on_rows
+                && (pivot.data_row_start as usize) >= pivot.filter_fields.len() + 2
+                && pivot.first_header_row.unwrap_or(1) == 1 {
+                let label_row = pivot.base_row + pivot.filter_fields.len() as u32;
+                let sheet_col = pivot.base_col + pivot.data_col_start;
+                let title = pivot.data_caption.as_deref().unwrap_or("值");
+                let text_cell_x = col_x(sheet, sheet_col, cfg);
+                let text_cell_y = row_y(sheet, label_row, cfg);
+                let text_avail_w = col_width_at(sheet, sheet_col, cfg);
+                let text_cell_h = row_height_at(sheet, label_row, cfg);
+                draw_cell_text(
+                    &mut self.font_context, &mut self.layout_context, &mut pixmap,
+                    title, text_cell_x, text_cell_y, text_avail_w, text_cell_h,
+                    scroll_x_pt / PT_TO_PX, scroll_y_pt / PT_TO_PX, header_col_w_pt * scale, header_row_h_pt * scale, scale * PT_TO_PX, scale, [0x20u8, 0x20, 0x20], true, false,
+                    10.0,
+                    "Carlito",
+                    "", "", text_avail_w,
+                );
             }
         }
 
@@ -1937,7 +2259,12 @@ impl<'a> CalcTileRenderer<'a> {
             let dst_w = (chart.width_pt * PT_TO_PX * scale).round() as u32;
             let dst_h = (chart.height_pt * PT_TO_PX * scale).round() as u32;
             if dst_w == 0 || dst_h == 0 { continue; }
-            let rgba = match crate::chart_render::render_chart_to_rgba_scaled(chart, dst_w, dst_h, scale) {
+            // 透视图:叠加字段按钮(上下带);非透视图/查不到透视表走原路径
+            let rgba_opt = match crate::chart_pivot_buttons::pivot_chart_button_specs(self.workbook, chart) {
+                Some((pb, _)) => crate::chart_pivot_buttons::render_chart_with_pivot_buttons_rgba(chart, dst_w, dst_h, scale, &pb).map(|(r, _)| r),
+                None => crate::chart_render::render_chart_to_rgba_scaled(chart, dst_w, dst_h, scale),
+            };
+            let rgba = match rgba_opt {
                 Some(r) => r,
                 None => continue,
             };
@@ -2120,6 +2447,20 @@ impl<'a> CalcTileRenderer<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn v339_pivot_corner_label_compact() {
+        use roe_model::calc::PivotLayoutMode as M;
+        assert_eq!(super::pivot_corner_label(M::Compact, "A", 0, true, None), "行标签");
+        assert_eq!(super::pivot_corner_label(M::Compact, "A", 0, true, Some("KW")), "KW");
+        assert_eq!(super::pivot_corner_label(M::Compact, "D", 0, false, Some("Datum")), "Datum");
+        assert_eq!(super::pivot_corner_label(M::Compact, "D", 0, false, None), "列标签");
+        // Compact 下只有一个标题格,后面的字段不再单独画标题
+        assert_eq!(super::pivot_corner_label(M::Compact, "B", 1, true, None), "B");
+        assert_eq!(super::pivot_corner_label(M::Outline, "A", 0, true, Some("X")), "A");
+        assert_eq!(super::pivot_corner_label(M::Tabular, "A", 0, true, None), "A");
+        assert_eq!(super::pivot_corner_label(M::Tabular, "D", 0, false, None), "D");
+    }
+
     use super::*;
     use roe_model::calc::*;
     use smallvec::smallvec;
@@ -2526,6 +2867,7 @@ mod tests {
                 end: (1, 0),
             },
             stop_if_true: false,
+            priority: u32::MAX,
             kind: roe_model::calc::ConditionalFormatKind::DataBar {
                 min: roe_model::calc::CfValue { kind: "min".to_string(), val: String::new(), gte: true },
                 max: roe_model::calc::CfValue { kind: "max".to_string(), val: String::new(), gte: true },
@@ -2593,6 +2935,7 @@ mod tests {
                 end: (1, 0),
             },
             stop_if_true: false,
+            priority: u32::MAX,
             kind: roe_model::calc::ConditionalFormatKind::ColorScale {
                 min_type: "min".to_string(),
                 min_value: None,
@@ -2644,6 +2987,7 @@ mod tests {
                 end: (2, 0),
             },
             stop_if_true: false,
+            priority: u32::MAX,
             kind: roe_model::calc::ConditionalFormatKind::CellFormat {
                 condition: "gt:0".to_string(),
                 format: roe_model::calc::CellFormat {
@@ -3501,5 +3845,27 @@ mod frozen_render_tests {
         eprintln!("[FZ] xs={xs} ys={ys} 不一致像素 角={corner} 上右={topright} 下左={botleft} 下右={botright}");
         assert_eq!(corner + topright + botleft + botright, 0,
             "象限不一致: 角={corner} 上右={topright} 下左={botleft} 下右={botright}");
+    }
+}
+
+
+#[cfg(test)]
+mod v342_pivot_fmt_tests {
+    use super::*;
+
+    #[test]
+    fn value_text_and_row_label() {
+        let mut m = roe_model::calc::PivotMeta::default();
+        assert_eq!(pivot_value_text(&m, 0, 1234.5), "1234.5");
+        assert_eq!(pivot_value_text(&m, 0, 163877.0), "163877");
+        assert_eq!(pivot_value_text(&m, 0, 0.1 + 0.2), "0.3");
+        assert_eq!(pivot_value_text(&m, 0, -2.0), "-2");
+        m.value_num_fmts = vec![Some("#,##0".to_string())];
+        assert_eq!(pivot_value_text(&m, 0, 110126.0), "110,126");
+        m.row_field_names = vec!["KW".to_string()];
+        m.row_field_num_fmts.insert("KW".to_string(), "\"KW \"00".to_string());
+        assert_eq!(pivot_row_label_text(&m, 0, "1"), "KW 01");
+        assert_eq!(pivot_row_label_text(&m, 0, "abc"), "abc");
+        assert_eq!(pivot_row_label_text(&m, 1, "1"), "1");
     }
 }
