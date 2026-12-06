@@ -11,6 +11,7 @@ pub mod xlsx_drawing_writer;
 pub mod xlsx_styles_writer;
 pub mod pptx;
 pub mod pptx_writer;
+pub mod tx_styles;
 pub mod pivot;
 pub mod pivot_date_group;
 

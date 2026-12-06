@@ -212,7 +212,7 @@ mod tests {
         use roe_model::impress::{AnimationNode, Presentation, Slide};
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: AnimationNode::TimingRoot { children: vec![] },

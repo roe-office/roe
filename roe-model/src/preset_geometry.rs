@@ -381,6 +381,8 @@ pub fn eval_preset_shape(
         out.push(path_cmd);
     }
 
+    // ROE-MOD(v373): RPPT-004 按标准 <a:path w h> 网格缩放到形状实际宽高
+    crate::preset_grid::apply_grid_scale(formula.name, &mut out, w, h);
     out
 }
 

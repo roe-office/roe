@@ -203,7 +203,7 @@ mod tests {
             slide_size: (960.0, 540.0),
             styles: roe_model::style::StyleRegistry::default(),
             slides: vec![
-                Slide { layout_idx: None,
+                Slide { hidden: false, layout_idx: None,
                     shapes: vec![
                         Shape {
                             id: 1,

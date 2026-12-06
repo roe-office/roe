@@ -37,6 +37,43 @@ struct ColorBrush {
 /// 照抄 Parley 官方 examples/tiny_skia_render/src/main.rs 里的 TinySkiaPen
 /// 实现，仅将裁剪从"无裁剪"改为支持可选的 tiny_skia::Mask（ROE 单元格
 /// 文字需要水平裁剪，官方 example 没有这个需求所以原版没有 mask 参数）。
+// v366: 文字裁剪用的 Mask 池。原先每个有字格子都 Mask::new(整屏),分配+清零约 0.2ms/格。
+// 现在整个线程复用一张,取出时只清上一次画过的脏矩形,输出与原来逐像素一致。
+thread_local! {
+    static CLIP_MASK_POOL: std::cell::RefCell<Option<(tiny_skia::Mask, (u32, u32, u32, u32))>> =
+        std::cell::RefCell::new(None);
+}
+
+fn acquire_clip_mask(pw: u32, ph: u32) -> Option<tiny_skia::Mask> {
+    let cached = CLIP_MASK_POOL.with(|p| p.borrow_mut().take());
+    if let Some((mut m, (x0, y0, x1, y1))) = cached {
+        if m.width() == pw && m.height() == ph {
+            let w = pw as usize;
+            let data = m.data_mut();
+            for y in y0..y1 {
+                let a = y as usize * w + x0 as usize;
+                let b = y as usize * w + x1 as usize;
+                data[a..b].fill(0);
+            }
+            return Some(m);
+        }
+    }
+    tiny_skia::Mask::new(pw, ph)
+}
+
+fn release_clip_mask(m: tiny_skia::Mask, dirty: (u32, u32, u32, u32)) {
+    CLIP_MASK_POOL.with(|p| *p.borrow_mut() = Some((m, dirty)));
+}
+
+/// 抗锯齿填充矩形可能影响到外扩 1px,脏区按此外扩并夹到位图范围内。
+fn clip_dirty_box(r: &tiny_skia::Rect, pw: u32, ph: u32) -> (u32, u32, u32, u32) {
+    let x1 = ((r.right().ceil() + 1.0).min(pw as f32).max(0.0)) as u32;
+    let y1 = ((r.bottom().ceil() + 1.0).min(ph as f32).max(0.0)) as u32;
+    let x0 = (((r.left().floor() - 1.0).max(0.0)) as u32).min(x1);
+    let y0 = (((r.top().floor() - 1.0).max(0.0)) as u32).min(y1);
+    (x0, y0, x1, y1)
+}
+
 struct TinySkiaPen<'a, 'b> {
     pixmap: &'b mut tiny_skia::PixmapMut<'a>,
     x: f32,
@@ -44,10 +81,21 @@ struct TinySkiaPen<'a, 'b> {
     paint: tiny_skia::Paint<'static>,
     open_path: tiny_skia::PathBuilder,
     clip_mask: Option<tiny_skia::Mask>,
+    pool_dirty: Option<(u32, u32, u32, u32)>,
     // WROOT-XLSX-SHAPE-ROT-01: 浮动形状旋转（xdr:sp rot）支持。默认
     // identity，不影响原有单元格文字渲染调用点（draw_cell_text 等
     // 两处从未调用 set_transform，行为与改动前完全一致）。
     transform: tiny_skia::Transform,
+}
+
+impl<'a, 'b> Drop for TinySkiaPen<'a, 'b> {
+    fn drop(&mut self) {
+        if let Some(d) = self.pool_dirty.take() {
+            if let Some(m) = self.clip_mask.take() {
+                release_clip_mask(m, d);
+            }
+        }
+    }
 }
 
 impl<'a, 'b> TinySkiaPen<'a, 'b> {
@@ -59,6 +107,7 @@ impl<'a, 'b> TinySkiaPen<'a, 'b> {
             paint: tiny_skia::Paint::default(),
             open_path: tiny_skia::PathBuilder::new(),
             clip_mask: None,
+            pool_dirty: None,
             transform: tiny_skia::Transform::identity(),
         }
     }
@@ -584,7 +633,7 @@ pub fn draw_cell_text_styled<'a, 'b>(
 
     let pw = pixmap.width();
     let ph = pixmap.height();
-    let mut mask = match tiny_skia::Mask::new(pw, ph) {
+    let mut mask = match acquire_clip_mask(pw, ph) {
         Some(m) => m,
         None => return,
     };
@@ -611,6 +660,7 @@ pub fn draw_cell_text_styled<'a, 'b>(
 
     let mut pen = TinySkiaPen::new(pixmap);
     pen.clip_mask = Some(mask);
+    pen.pool_dirty = Some(clip_dirty_box(&clip_rect, pw, ph));
 
     for line in layout.lines() {
         for item in line.items() {
@@ -778,7 +828,7 @@ pub fn draw_cell_rich_text<'a, 'b>(
 
     let pw = pixmap.width();
     let ph = pixmap.height();
-    let mut mask = match tiny_skia::Mask::new(pw, ph) {
+    let mut mask = match acquire_clip_mask(pw, ph) {
         Some(m) => m,
         None => return,
     };
@@ -800,6 +850,7 @@ pub fn draw_cell_rich_text<'a, 'b>(
 
     let mut pen = TinySkiaPen::new(pixmap);
     pen.clip_mask = Some(mask);
+    pen.pool_dirty = Some(clip_dirty_box(&clip_rect, pw, ph));
 
     // ROOT-078: strikethrough is drawn manually by the renderer (Parley
     // only carries decoration info, it does not draw it -- following the
@@ -1462,8 +1513,19 @@ pub fn draw_floating_shape(
                     roe_model::common::PathCommand::QuadTo { x1, y1, x, y } => {
                         pb.quad_to(sx + x1 * scale, sy + y1 * scale, sx + x * scale, sy + y * scale);
                     }
-                    roe_model::common::PathCommand::ArcTo { .. } => {
-                        // 照抄 roe-writer：第一版未实现 ArcTo 转换，跳过。
+                    roe_model::common::PathCommand::ArcTo { cx, cy, rx, ry, start_deg, sweep_deg } => {
+                        // 圆心/半径为形状局部坐标,角度为 1/60000 度;转三次贝塞尔后同样 *scale+offset。
+                        let (p0, segs) = roe_model::arc::arc_to_cubics(*cx, *cy, *rx, *ry, *start_deg, *sweep_deg);
+                        if pb.is_empty() {
+                            pb.move_to(sx + p0[0] * scale, sy + p0[1] * scale);
+                        }
+                        for s in &segs {
+                            pb.cubic_to(
+                                sx + s[0] * scale, sy + s[1] * scale,
+                                sx + s[2] * scale, sy + s[3] * scale,
+                                sx + s[4] * scale, sy + s[5] * scale,
+                            );
+                        }
                     }
                     roe_model::common::PathCommand::Close => {
                         pb.close();
@@ -1547,11 +1609,63 @@ pub fn draw_floating_shape(
         built_path
     };
 
-    if let Some(roe_model::common::FillStyle::Solid(c)) = &shape.fill {
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
-        paint.anti_alias = true;
-        pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+    match &shape.fill {
+        Some(roe_model::common::FillStyle::Solid(c)) => {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a));
+            paint.anti_alias = true;
+            pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+        // v398a: 渐变(线性;径向/矩形用径向近似)
+        Some(roe_model::common::FillStyle::Gradient { stops, kind, .. }) => {
+            if let Some(paint) = calc_gradient_paint_v398(stops, kind, sx, sy, w_px, h_px) {
+                pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            }
+        }
+        // v398c: 图案填充(8x8 点阵,一格 0.75pt,最近邻平铺,锚在形状左上角)
+        Some(roe_model::common::FillStyle::Pattern { preset, fg, bg }) => {
+            let tile = roe_model::pattern::tile_premul_rgba(preset, (fg.r, fg.g, fg.b, fg.a), (bg.r, bg.g, bg.b, bg.a));
+            if let Some(mut pm) = tiny_skia::Pixmap::new(8, 8) {
+                if tile.len() == pm.data().len() {
+                    pm.data_mut().copy_from_slice(&tile);
+                    let k = (roe_model::pattern::CELL_PT * scale).max(0.01);
+                    let mut t = tiny_skia::Transform::from_scale(k, k).post_translate(sx, sy);
+                    if let Some(rt) = rotate_transform { t = t.post_concat(rt); }
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.shader = tiny_skia::Pattern::new(pm.as_ref(), tiny_skia::SpreadMode::Repeat, tiny_skia::FilterQuality::Nearest, 1.0, t);
+                    pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                }
+            }
+        }
+        // v398c: 纹理/平铺图片
+        Some(roe_model::common::FillStyle::PictureTiled { image, tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, .. }) => {
+            if let Some(pm) = calc_cached_pixmap_v398(&image.data) {
+                let kx = 0.75 * *tile_scale_x * scale;
+                let ky = 0.75 * *tile_scale_y * scale;
+                if kx > 0.0 && ky > 0.0 {
+                    let mut t = tiny_skia::Transform::from_scale(kx, ky)
+                        .post_translate(sx + *tile_offset_x * scale, sy + *tile_offset_y * scale);
+                    if let Some(rt) = rotate_transform { t = t.post_concat(rt); }
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.shader = tiny_skia::Pattern::new(tiny_skia::Pixmap::as_ref(&*pm), tiny_skia::SpreadMode::Repeat, tiny_skia::FilterQuality::Bilinear, 1.0, t);
+                    pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                }
+            }
+        }
+        // v398c: 单张图片,拉伸铺满形状包围盒
+        Some(roe_model::common::FillStyle::Picture(image)) => {
+            if let Some(pm) = calc_cached_pixmap_v398(&image.data) {
+                let (iw, ih) = (pm.width() as f32, pm.height() as f32);
+                if iw > 0.0 && ih > 0.0 && w_px > 0.0 && h_px > 0.0 {
+                    let mut t = tiny_skia::Transform::from_scale(w_px / iw, h_px / ih).post_translate(sx, sy);
+                    if let Some(rt) = rotate_transform { t = t.post_concat(rt); }
+                    let mut paint = tiny_skia::Paint::default();
+                    paint.shader = tiny_skia::Pattern::new(tiny_skia::Pixmap::as_ref(&*pm), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, 1.0, t);
+                    pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                }
+            }
+        }
+        _ => {}
     }
     // 边框:按 shape.stroke 描边,宽度 pt 乘 pt→像素系数(scale 此时已含该系数),至少 1 像素。
     if let Some(st) = &shape.stroke {
@@ -1798,4 +1912,97 @@ fn symbol_char_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
         }
     }
     v
+}
+
+
+/// v398a: Calc 浮动形状渐变画笔。x/y/w/h 为形状在像素坐标系的包围盒。
+/// 角度约定同 Writer:0=自左向右,90=自上而下;Radial/Rect 以径向渐变近似。
+fn calc_gradient_paint_v398(
+    stops: &[roe_model::common::GradientStop],
+    kind: &roe_model::common::GradientKind,
+    x: f32, y: f32, w: f32, h: f32,
+) -> Option<tiny_skia::Paint<'static>> {
+    if stops.is_empty() {
+        return None;
+    }
+    let sk_stops: Vec<tiny_skia::GradientStop> = stops
+        .iter()
+        .map(|s| tiny_skia::GradientStop::new(s.pos, tiny_skia::Color::from_rgba8(s.color.r, s.color.g, s.color.b, s.color.a)))
+        .collect();
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    let shader = match kind {
+        roe_model::common::GradientKind::Linear { angle } => {
+            let a = angle.to_radians();
+            let half = ((w * w + h * h).sqrt()) / 2.0;
+            let (dx, dy) = (a.cos() * half, a.sin() * half);
+            tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(cx - dx, cy - dy),
+                tiny_skia::Point::from_xy(cx + dx, cy + dy),
+                sk_stops,
+                tiny_skia::SpreadMode::Pad,
+                tiny_skia::Transform::identity(),
+            )
+        }
+        roe_model::common::GradientKind::Radial { .. } | roe_model::common::GradientKind::Rect { .. } => {
+            let r = ((w * w + h * h).sqrt()) / 2.0;
+            let c = tiny_skia::Point::from_xy(cx, cy);
+            tiny_skia::RadialGradient::new(c, 0.0, c, r, sk_stops, tiny_skia::SpreadMode::Pad, tiny_skia::Transform::identity())
+        }
+    };
+    shader.map(|s| {
+        let mut paint = tiny_skia::Paint::default();
+        paint.shader = s;
+        paint.anti_alias = true;
+        paint
+    })
+}
+
+
+/// v398c: 图片字节 → 预乘 alpha Pixmap,带线程内小缓存(16 项),避免滚动时每帧重复解码。
+/// key = 长度 + 均匀抽样 512 字节的哈希,同时比对长度。
+fn calc_cached_pixmap_v398(data: &[u8]) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+    use std::hash::{Hash, Hasher};
+    if data.is_empty() {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.len().hash(&mut h);
+    let step = (data.len() / 512).max(1);
+    let mut i = 0;
+    while i < data.len() {
+        data[i].hash(&mut h);
+        i += step;
+    }
+    let key = h.finish();
+    thread_local! {
+        static FILL_IMG_CACHE_V398: std::cell::RefCell<Vec<(u64, usize, std::rc::Rc<tiny_skia::Pixmap>)>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+    FILL_IMG_CACHE_V398.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(e) = c.iter().find(|e| e.0 == key && e.1 == data.len()) {
+            return Some(e.2.clone());
+        }
+        let rgba = image::load_from_memory(data).ok()?.to_rgba8();
+        let (iw, ih) = (rgba.width(), rgba.height());
+        let mut pm = tiny_skia::Pixmap::new(iw, ih)?;
+        {
+            let raw = rgba.as_raw();
+            let dst = pm.data_mut();
+            for i in (0..raw.len()).step_by(4) {
+                let a = raw[i + 3] as u32;
+                dst[i] = ((raw[i] as u32 * a) / 255) as u8;
+                dst[i + 1] = ((raw[i + 1] as u32 * a) / 255) as u8;
+                dst[i + 2] = ((raw[i + 2] as u32 * a) / 255) as u8;
+                dst[i + 3] = raw[i + 3];
+            }
+        }
+        let rc = std::rc::Rc::new(pm);
+        if c.len() >= 16 {
+            c.remove(0);
+        }
+        c.push((key, data.len(), rc.clone()));
+        Some(rc)
+    })
 }

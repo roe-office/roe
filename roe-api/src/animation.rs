@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn test_tick_slide_idx_out_of_range() {
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![],
             master_idx: None,
             animation_tree: roe_model::impress::AnimationNode::TimingRoot { children: vec![] },
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn test_tick_empty_timeline_returns_empty_array() {
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![],
             master_idx: None,
             animation_tree: roe_model::impress::AnimationNode::TimingRoot { children: vec![] },
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn test_on_click_empty_timeline_returns_empty_array() {
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![],
             master_idx: None,
             animation_tree: roe_model::impress::AnimationNode::TimingRoot { children: vec![] },

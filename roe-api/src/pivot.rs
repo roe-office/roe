@@ -765,7 +765,7 @@ pub extern "C" fn roe_get_pivot_collapse_icons(handle: u64, sheet_idx: u32) -> *
             None => { set_last_error(format!("roe_get_pivot_collapse_icons: sheet_idx={sheet_idx} 无透视表元数据")); return None; }
         };
         #[derive(serde::Serialize)]
-        struct IconJson { field_name: String, row: u32, col: u32, collapsed: bool, path: Vec<String>, is_col: bool }
+        struct IconJson { field_name: String, row: u32, col: u32, collapsed: bool, path: Vec<String>, is_col: bool, indent: u32 }
         let mut p = pivot.clone();
         p.compute_spans();
         let mut out: Vec<IconJson> = Vec::new();
@@ -792,6 +792,7 @@ pub extern "C" fn roe_get_pivot_collapse_icons(handle: u64, sheet_idx: u32) -> *
                             collapsed,
                             path: path.clone(),
                             is_col: true,
+                            indent: 0,
                         });
                     }
                 }
@@ -830,6 +831,7 @@ pub extern "C" fn roe_get_pivot_collapse_icons(handle: u64, sheet_idx: u32) -> *
                             collapsed,
                             path: path.clone(),
                             is_col: false,
+                            indent: if compact { depth } else { 0 },
                         });
                     }
                 }
@@ -881,9 +883,18 @@ pub extern "C" fn roe_get_pivot_extent(handle: u64, sheet_idx: u32) -> *mut c_ch
     let result = handle::with_entry(handle, |entry| {
         let RoeDocument::Calc(wb) = &entry.doc else { return None; };
         let p = wb.sheets.get(sheet_idx as usize)?.pivot.as_ref()?;
+        // v401: 以物化后的真实包围盒(cells_rect)为准,并入 base/last 与筛选区,取并集
+        let mut r1 = p.base_row;
+        let mut c1 = p.base_col;
+        let mut r2 = p.last_row;
+        let mut c2 = p.last_col;
+        if p.filter_row_start < r1 { r1 = p.filter_row_start; }
+        if let Some((a1, b1, a2, b2)) = p.cells_rect {
+            r1 = r1.min(a1); c1 = c1.min(b1); r2 = r2.max(a2); c2 = c2.max(b2);
+        }
         Some(format!(
-            "{{\"base_row\":{},\"base_col\":{},\"last_row\":{},\"last_col\":{}}}",
-            p.base_row, p.base_col, p.last_row, p.last_col
+            "{{\"base_row\":{},\"base_col\":{},\"last_row\":{},\"last_col\":{},\"filter_row_start\":{}}}",
+            r1, c1, r2, c2, p.filter_row_start
         ))
     });
     match result {

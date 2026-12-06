@@ -369,7 +369,7 @@ pub fn register(engine: &mut Engine) {
                 return Err(format!("err:master_idx={} 越界(共 {} 个母版,先用 list_masters 查看;-1 表示不挂母版)", master_idx, mn));
             }
             let m_idx = if master_idx < 0 { None } else { Some(master_idx as usize) };
-            let slide = Slide { layout_idx: None,
+            let slide = Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: m_idx,
                 animation_tree: AnimationNode::default(),
@@ -493,6 +493,7 @@ pub fn register(engine: &mut Engine) {
                     anchor: TextAnchor::Top,
                     ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                     vert: TextVert::default(),
+                    lst_style_xml: None,
                 },
                 placeholder: None,
                 st_cxn: None,
@@ -574,6 +575,7 @@ pub fn register(engine: &mut Engine) {
                     anchor: TextAnchor::Top,
                     ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                     vert: TextVert::default(),
+                    lst_style_xml: None,
                 },
                 placeholder: None,
                 st_cxn: if from_shape_id < 0 { None } else { Some((from_shape_id as u32, from_idx as u32)) },
@@ -901,7 +903,7 @@ mod tests {
             styles: roe_model::style::StyleRegistry::default(),
             theme_colors: std::collections::HashMap::new(),
             default_text_style: Default::default(),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![Shape {
                     id: 1,
                     geometry: ShapeGeometry::Rect,
@@ -914,6 +916,7 @@ mod tests {
                         anchor: TextAnchor::Top,
                         ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                         vert: TextVert::default(),
+                        lst_style_xml: None,
                     },
             placeholder: None,
             end_cxn: None,

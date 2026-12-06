@@ -494,7 +494,7 @@ fn lay_insert_blank_after(pres: &mut roe_model::impress::Presentation, after: us
         let s = &pres.slides[r];
         (s.master_idx, s.background.clone(), s.layout_shapes.clone(), r + 1)
     };
-    let slide = roe_model::impress::Slide {
+    let slide = roe_model::impress::Slide { hidden: false,
         layout_idx: None,
         shapes: vec![],
         master_idx,
@@ -554,11 +554,13 @@ fn lay_apply(pres: &mut roe_model::impress::Presentation, slide_idx: usize, layo
                 sh.position = l.position.clone();
                 if let ShapeContent::Text(_) = &sh.content {
                     sh.text_body = l.text_body.clone();
+                    sh.text_body.lst_style_xml = None; // v405: 幻灯片不继承版式的 lstStyle 原文
                 }
                 if let (Some(dst), Some(src)) = (sh.placeholder.as_mut(), l.placeholder.as_ref()) {
                     dst.ph_type = src.ph_type.clone();
                     dst.index = src.index;
                     dst.hint_style = src.hint_style.clone();
+                    dst.hint_text = match &l.content { roe_model::impress::ShapeContent::Text(ps) => ps.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>()).find(|t| !t.trim().is_empty()), _ => None }.map(|t| t.to_string());
                 }
             }
             None => {
@@ -1776,7 +1778,7 @@ mod layout_tests {
         s.id = id;
         s.position = roe_model::common::Transform::from_rect(10.0, y, 300.0, 40.0);
         s.content = ShapeContent::Text(vec![]);
-        s.placeholder = Some(PlaceholderInfo { ph_type: Some(ty.to_string()), index: Some(idx), hint_style: None });
+        s.placeholder = Some(PlaceholderInfo { ph_type: Some(ty.to_string()), index: Some(idx), hint_style: None, hint_text: None });
         s
     }
 

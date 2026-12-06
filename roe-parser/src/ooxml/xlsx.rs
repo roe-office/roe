@@ -224,7 +224,17 @@ impl XlsxParser {
                     sl_anchors.extend(extract_slicer_anchors(&drawing_xml, &sheet));
                     let drawing_xml_clean = strip_slicer_alternate_content(&strip_chartex_fallback(&drawing_xml));
                     collect_xlsx_images(&mut zip, &drawing_xml_clean, &drawing_rel_map, &mut sheet);
-                    collect_xlsx_shapes(&drawing_xml_clean, &mut sheet, &theme_colors);
+                    let shape_media: HashMap<String, Vec<u8>> = if drawing_xml_clean.contains("<a:blipFill") {
+                        let mut m = HashMap::new();
+                        for (rid, target) in &drawing_rel_map {
+                            if !target.contains("media/") { continue; }
+                            if let Ok(b) = read_zip_entry_binary(&mut zip, &normalize_sheet_path(target)) {
+                                m.insert(rid.clone(), b);
+                            }
+                        }
+                        m
+                    } else { HashMap::new() };
+                    collect_xlsx_shapes_with_media(&drawing_xml_clean, &mut sheet, &theme_colors, &shape_media);
                 }
             }
             // v156：B路径接线 —— 检测 sheet rels 里的 pivotTable 引用，
@@ -4292,6 +4302,17 @@ struct RawXlsxShape {
     /// fallback逻辑）。
     anchor_from: Option<(u32, i64, u32, i64)>,
     anchor_to: Option<(u32, i64, u32, i64)>,
+    /// v398b: spPr gradFill 色标(pos 0-1, rgb)、线性角度(度)、path 类型(circle/rect)
+    grad_stops: Vec<(f32, (u8, u8, u8))>,
+    grad_angle: Option<f32>,
+    grad_path: Option<String>,
+    /// v400: spPr pattFill 预设名与前景/背景色
+    patt_prst: Option<String>,
+    patt_fg: Option<(u8, u8, u8)>,
+    patt_bg: Option<(u8, u8, u8)>,
+    /// v400: spPr blipFill 的 rid 与平铺参数(tx,ty 单位 pt;sx,sy 比例;algn)
+    blip_rid: Option<String>,
+    blip_tile: Option<(f32, f32, f32, f32, String)>,
 }
 
 /// 局部attr辅助函数：与pptx.rs的attr_str同签名同实现，避免跨文件依赖
@@ -4323,6 +4344,11 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
     let mut in_tx_body = false;
     let mut in_t = false;
     let mut in_sp_fill = false; // 在spPr的solidFill内（区分ln的solidFill）
+    let mut in_grad_fill = false; // v398b: 在 spPr 的 gradFill 内
+    let mut cur_gs_pos: Option<f32> = None;
+    let mut in_patt_fill = false; // v400: 在 spPr 的 pattFill 内
+    let mut patt_which: u8 = 0; // 0 无 / 1 fgClr / 2 bgClr
+    let mut in_blip_fill = false; // v400: 在 spPr 的 blipFill 内
     let mut in_ln = false;
     let mut in_style = false;      // 在 <xdr:style> 内
     let mut in_font_ref = false;   // 在 <xdr:style><a:fontRef> 内
@@ -4478,6 +4504,53 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                         cur.ln_lum_off = attr_str_local(e, b"val").and_then(|v| v.parse::<f64>().ok()).map(|v| v / 100000.0);
                     }
                     b"solidFill" if in_sppr && !in_ln => { in_sp_fill = true; }
+                    b"gradFill" if in_sppr && !in_ln => { in_grad_fill = true; cur.grad_stops.clear(); cur.grad_angle = None; cur.grad_path = None; }
+                    b"gs" if in_grad_fill => {
+                        cur_gs_pos = attr_str_local(e, b"pos").and_then(|v| v.parse::<f32>().ok()).map(|v| (v / 100000.0).clamp(0.0, 1.0));
+                    }
+                    b"srgbClr" if in_grad_fill && cur_gs_pos.is_some() => {
+                        if let Some(hex) = attr_str_local(e, b"val") {
+                            let hex = hex.trim_start_matches('#');
+                            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                                cur.grad_stops.push((cur_gs_pos.unwrap_or(0.0), (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8)));
+                            }
+                        }
+                    }
+                    b"lin" if in_grad_fill => {
+                        cur.grad_angle = attr_str_local(e, b"ang").and_then(|v| v.parse::<f32>().ok()).map(|v| v / 60000.0);
+                    }
+                    b"path" if in_grad_fill => { cur.grad_path = attr_str_local(e, b"path"); }
+                    b"pattFill" if in_sppr && !in_ln => {
+                        in_patt_fill = true; patt_which = 0;
+                        cur.patt_prst = attr_str_local(e, b"prst");
+                        cur.patt_fg = None; cur.patt_bg = None;
+                    }
+                    b"blipFill" if in_sppr && !in_ln => {
+                        in_blip_fill = true;
+                        cur.blip_rid = None; cur.blip_tile = None;
+                    }
+                    b"blip" if in_blip_fill => { cur.blip_rid = attr_str_local(e, b"embed"); }
+                    b"tile" if in_blip_fill => {
+                        let f = |k: &[u8], d: f32| attr_str_local(e, k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+                        cur.blip_tile = Some((
+                            f(b"tx", 0.0) / 12700.0,
+                            f(b"ty", 0.0) / 12700.0,
+                            f(b"sx", 100000.0) / 100000.0,
+                            f(b"sy", 100000.0) / 100000.0,
+                            attr_str_local(e, b"algn").unwrap_or_else(|| "tl".to_string()),
+                        ));
+                    }
+                    b"fgClr" if in_patt_fill => { patt_which = 1; }
+                    b"bgClr" if in_patt_fill => { patt_which = 2; }
+                    b"srgbClr" if in_patt_fill && patt_which != 0 => {
+                        if let Some(hex) = attr_str_local(e, b"val") {
+                            let hex = hex.trim_start_matches('#');
+                            if let Ok(v) = u32::from_str_radix(hex, 16) {
+                                let c = (((v >> 16) & 0xff) as u8, ((v >> 8) & 0xff) as u8, (v & 0xff) as u8);
+                                if patt_which == 1 { cur.patt_fg = Some(c); } else { cur.patt_bg = Some(c); }
+                            }
+                        }
+                    }
                     b"uFill" if in_tx_body => { in_ufill = true; }
                     b"solidFill" if in_tx_body && !in_ufill => { in_run_fill = true; }
                     b"lumMod" if in_run_fill => {
@@ -4652,6 +4725,11 @@ fn extract_shapes_from_drawing(xml: &str) -> Vec<RawXlsxShape> {
                     b"ln" => { in_ln = false; }
                     b"uFill" => { in_ufill = false; }
                     b"solidFill" => { in_sp_fill = false; if !in_ufill { in_run_fill = false; } }
+                    b"gs" => { cur_gs_pos = None; }
+                    b"gradFill" => { in_grad_fill = false; cur_gs_pos = None; }
+                    b"fgClr" | b"bgClr" => { patt_which = 0; }
+                    b"pattFill" => { in_patt_fill = false; patt_which = 0; }
+                    b"blipFill" => { in_blip_fill = false; }
                     b"style" => { in_style = false; }
                     b"fontRef" => { in_font_ref = false; }
                     b"fillRef" => { in_fill_ref = false; }
@@ -4813,6 +4891,11 @@ fn anchor_to_pt(sheet: &Sheet, anchor: (u32, i64, u32, i64)) -> (f32, f32) {
 }
 
 fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet, theme_colors: &HashMap<String, Color>) {
+    collect_xlsx_shapes_with_media(drawing_xml, sheet, theme_colors, &HashMap::new());
+}
+
+/// v400: shape_media 为 drawing rel 的 rid -> 图片字节,用于形状 blipFill(单图/平铺)
+fn collect_xlsx_shapes_with_media(drawing_xml: &str, sheet: &mut Sheet, theme_colors: &HashMap<String, Color>, shape_media: &HashMap<String, Vec<u8>>) {
     use roe_model::calc::FloatingShape;
     use roe_model::common::{Color, FillStyle, ShapeGeometry};
     use roe_model::writer::{Paragraph, Run};
@@ -4918,9 +5001,46 @@ fn collect_xlsx_shapes(drawing_xml: &str, sheet: &mut Sheet, theme_colors: &Hash
         let style_themed_fill = raw.style_fill_scheme.as_deref().and_then(|n| {
             resolve_scheme_fill(n, None, None, theme_colors)
         });
-        let fill = themed_fill.or(raw.fill_rgb).or(style_themed_fill).or(raw.style_fill_rgb).map(|(r, g, b)| {
-            FillStyle::Solid(Color { r, g, b, a: 255 })
-        });
+        let fill = if raw.grad_stops.len() >= 2 {
+            let stops: Vec<roe_model::common::GradientStop> = raw.grad_stops.iter()
+                .map(|(pos, (r, g, b))| roe_model::common::GradientStop { pos: *pos, color: Color { r: *r, g: *g, b: *b, a: 255 } })
+                .collect();
+            let kind = match raw.grad_path.as_deref() {
+                Some("circle") => roe_model::common::GradientKind::Radial { cx: 0.5, cy: 0.5 },
+                Some(_) => roe_model::common::GradientKind::Rect { cx: 0.5, cy: 0.5 },
+                None => roe_model::common::GradientKind::Linear { angle: raw.grad_angle.unwrap_or(0.0) },
+            };
+            Some(FillStyle::Gradient { stops, kind, rotate_with_shape: true })
+        } else if let Some(bytes) = raw.blip_rid.as_ref().and_then(|rid| shape_media.get(rid)) {
+            let image = roe_model::common::ImageData {
+                data: bytes.clone(),
+                mime: sniff_image_mime(bytes),
+                ..Default::default()
+            };
+            match raw.blip_tile.clone() {
+                Some((tx, ty, sx, sy, al)) => Some(FillStyle::PictureTiled {
+                    image,
+                    tile_offset_x: tx,
+                    tile_offset_y: ty,
+                    tile_scale_x: sx,
+                    tile_scale_y: sy,
+                    tile_align: al,
+                }),
+                None => Some(FillStyle::Picture(image)),
+            }
+        } else if let Some(prst) = raw.patt_prst.clone() {
+            let (fr, fg_, fb) = raw.patt_fg.unwrap_or((0, 0, 0));
+            let (br, bg_, bb) = raw.patt_bg.unwrap_or((255, 255, 255));
+            Some(FillStyle::Pattern {
+                preset: prst,
+                fg: Color { r: fr, g: fg_, b: fb, a: 255 },
+                bg: Color { r: br, g: bg_, b: bb, a: 255 },
+            })
+        } else {
+            themed_fill.or(raw.fill_rgb).or(style_themed_fill).or(raw.style_fill_rgb).map(|(r, g, b)| {
+                FillStyle::Solid(Color { r, g, b, a: 255 })
+            })
+        };
 
         // 段落组装：extract_shapes_from_drawing 已按 <a:p> 边界分组，
         // text_runs 是 Vec<段落 Vec<run>>，每个内层 Vec 组装成一个
@@ -7119,6 +7239,60 @@ mod tests_v327_underline_color {
     }
 
     fn near(a: u8, b: u8, tol: i32) -> bool { (a as i32 - b as i32).abs() <= tol }
+
+    #[test]
+    fn v400_blip_fill_parsed() {
+        let stretch = shape_xml(
+            r#"<a:blipFill><a:blip xmlns:r="r" r:embed="rIdF1"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#,
+            "",
+            r#"<a:rPr lang="en-US" sz="1200"/>"#,
+        );
+        let mut media: HashMap<String, Vec<u8>> = HashMap::new();
+        media.insert("rIdF1".to_string(), vec![0x89, b'P', b'N', b'G', 1, 2, 3]);
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes_with_media(&stretch, &mut sheet, &theme(), &media);
+        match &sheet.floating_shapes[0].fill {
+            Some(roe_model::common::FillStyle::Picture(img)) => assert_eq!(img.data.len(), 7),
+            other => panic!("应解析为 Picture, 实际 {:?}", other),
+        }
+        let tiled = shape_xml(
+            r#"<a:blipFill><a:blip xmlns:r="r" r:embed="rIdF1"/><a:tile tx="127000" ty="0" sx="60000" sy="50000" flip="none" algn="ctr"/></a:blipFill>"#,
+            "",
+            r#"<a:rPr lang="en-US" sz="1200"/>"#,
+        );
+        let mut sheet2 = Sheet::default();
+        collect_xlsx_shapes_with_media(&tiled, &mut sheet2, &theme(), &media);
+        match &sheet2.floating_shapes[0].fill {
+            Some(roe_model::common::FillStyle::PictureTiled { tile_offset_x, tile_scale_x, tile_scale_y, tile_align, .. }) => {
+                assert!((tile_offset_x - 10.0).abs() < 0.01);
+                assert!((tile_scale_x - 0.6).abs() < 0.001 && (tile_scale_y - 0.5).abs() < 0.001);
+                assert_eq!(tile_align, "ctr");
+            }
+            other => panic!("应解析为 PictureTiled, 实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn v400_patt_fill_parsed() {
+        let xml = shape_xml(
+            r#"<a:pattFill prst="dkDnDiag"><a:fgClr><a:srgbClr val="FF0010"/></a:fgClr><a:bgClr><a:srgbClr val="010203"/></a:bgClr></a:pattFill>"#,
+            r#"<a:ln w="9525"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>"#,
+            r#"<a:rPr lang="en-US" sz="1200"/>"#,
+        );
+        let mut sheet = Sheet::default();
+        collect_xlsx_shapes(&xml, &mut sheet, &theme());
+        match &sheet.floating_shapes[0].fill {
+            Some(roe_model::common::FillStyle::Pattern { preset, fg, bg }) => {
+                assert_eq!(preset, "dkDnDiag");
+                assert_eq!((fg.r, fg.g, fg.b), (0xFF, 0x00, 0x10));
+                assert_eq!((bg.r, bg.g, bg.b), (0x01, 0x02, 0x03));
+            }
+            other => panic!("应解析为 Pattern, 实际 {:?}", other),
+        }
+        // 描边色不得被图案色污染
+        let st = sheet.floating_shapes[0].stroke.as_ref().expect("应有描边");
+        assert_eq!((st.color.r, st.color.g, st.color.b), (0x00, 0xFF, 0x00));
+    }
 
     #[test]
     fn v327_ul_ln_scheme_color() {

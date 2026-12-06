@@ -10,6 +10,11 @@ pub fn pivot_icon_size(cell_h: f32) -> f32 {
     (cell_h - 2.0).min(16.0).max(9.0)
 }
 
+/// v364: 透视表紧凑布局每层缩进像素。画法与前台命中必须同一公式(前台 main.rs 内联一份 12.0)。
+pub fn pivot_indent_px(depth: u32, cell_h: f32) -> f32 {
+    depth as f32 * pivot_icon_size(cell_h) * 2.0
+}
+
 pub struct CalcTileRenderer<'a> {
     pub workbook: &'a roe_model::calc::Workbook,
     pub config:   CalcRenderConfig,
@@ -355,10 +360,12 @@ impl<'a> CalcTileRenderer<'a> {
             (scroll_x_pt, 0.0, (xs, vw), (0, ys)),
             (0.0, scroll_y_pt, (0, xs), (ys, vh)),
         ];
+        let narrow = std::env::var_os("ROE_FREEZE_FULL").is_none();
         for (sx, sy, (x0, x1), (y0, y1)) in passes {
             if x0 >= x1 || y0 >= y1 { continue; }
-            if !self.render_viewport_plain(
-                sx, sy, vw, vh, zoom_pct, header_col_w_pt, header_row_h_pt, &mut tmp,
+            let clip = if narrow { Some((x1, y1)) } else { None };
+            if !self.render_viewport_plain_clip(
+                sx, sy, vw, vh, zoom_pct, header_col_w_pt, header_row_h_pt, &mut tmp, clip,
             ) { return false; }
             for y in y0..y1 {
                 let a = (y as usize) * row_bytes + (x0 as usize) * 4;
@@ -379,6 +386,25 @@ impl<'a> CalcTileRenderer<'a> {
         header_col_w_pt: f32,
         header_row_h_pt: f32,
         buf: &mut [u8],
+    ) -> bool {
+        self.render_viewport_plain_clip(
+            scroll_x_pt, scroll_y_pt, vw, vh, zoom_pct, header_col_w_pt, header_row_h_pt, buf, None,
+        )
+    }
+
+    /// cell_clip=Some((x1,y1)):单元格文字循环只需覆盖像素 x<x1、y<y1 附近的行列
+    /// (冻结窗格后 3 遍用;外扩余量防漏掉溢出字;其余绘制与溢出判断不变)。
+    fn render_viewport_plain_clip(
+        &mut self,
+        scroll_x_pt: f32,
+        scroll_y_pt: f32,
+        vw: u32,
+        vh: u32,
+        zoom_pct: u32,
+        header_col_w_pt: f32,
+        header_row_h_pt: f32,
+        buf: &mut [u8],
+        cell_clip: Option<(u32, u32)>,
     ) -> bool {
         let expected = (vw as usize) * (vh as usize) * 4;
         if buf.len() != expected { return false; }
@@ -409,6 +435,21 @@ impl<'a> CalcTileRenderer<'a> {
         let col_end   = col_at_x(sheet, (scroll_x_pt + data_logical_w) / PT_TO_PX, cfg) + 1;
         let row_start = row_at_y(sheet, scroll_y_pt / PT_TO_PX, cfg);
         let row_end   = row_at_y(sheet, (scroll_y_pt + data_logical_h) / PT_TO_PX, cfg) + 1;
+        // 文字循环专用上界(默认等于 col_end/row_end;col_end 本身不动,溢出判断仍用它)
+        let (cell_col_hi, cell_row_hi) = match cell_clip {
+            Some((cx1, cy1)) => {
+                let ch = if cx1 < vw {
+                    let lx = (cx1 as f32) / scale - header_col_w_pt + scroll_x_pt;
+                    (col_at_x(sheet, lx / PT_TO_PX, cfg) + 2).min(col_end)
+                } else { col_end };
+                let rh = if cy1 < vh {
+                    let ly = (cy1 as f32) / scale - header_row_h_pt + scroll_y_pt;
+                    (row_at_y(sheet, ly / PT_TO_PX, cfg) + 3).min(row_end)
+                } else { row_end };
+                (ch, rh)
+            }
+            None => (col_end, row_end),
+        };
 
         let tx = tiny_skia::Transform::from_translate(
             -scroll_x_pt + header_col_w_pt,
@@ -629,19 +670,21 @@ impl<'a> CalcTileRenderer<'a> {
         }
 
         // 数据条 / 色阶渲染（独立文件实现，见 cond_format_render.rs）
+        let bars_narrow = cell_clip.is_some() && std::env::var_os("ROE_FREEZE_FULL").is_none();
+        let (bar_col_hi, bar_row_hi) = if bars_narrow { (cell_col_hi, cell_row_hi) } else { (col_end, row_end) };
         crate::cond_format_render::render_databar_and_colorscale(
-            &mut pixmap, sheet, cfg, tx, row_start, row_end, col_start, col_end,
+            &mut pixmap, sheet, cfg, tx, row_start, bar_row_hi, col_start, bar_col_hi,
             self.workbook, self.formula_evaluator.as_deref(),
         );
 
         // Sparkline（迷你图）渲染（独立文件实现，见 sparkline_render.rs）
         crate::sparkline_render::render_sparklines(
-            &mut pixmap, sheet, cfg, tx, row_start, row_end, col_start, col_end,
+            &mut pixmap, sheet, cfg, tx, row_start, bar_row_hi, col_start, bar_col_hi,
         );
 
         // 数据验证可视化标记（list下拉箭头/错误红角，独立文件实现，见 data_validation_render.rs）
         crate::data_validation_render::render_data_validation_marks(
-            &mut pixmap, sheet, cfg, tx, row_start, row_end, col_start, col_end,
+            &mut pixmap, sheet, cfg, tx, row_start, bar_row_hi, col_start, bar_col_hi,
         );
 
         // 单元格文字
@@ -718,12 +761,12 @@ impl<'a> CalcTileRenderer<'a> {
             }
         }
 
-        for col_idx in col_start..col_end {
+        for col_idx in col_start..cell_col_hi {
             if let Some(sc) = sheet.cells.cols.get(&col_idx) {
                 for block in &sc.blocks {
                     for (i, val) in block.values.iter().enumerate() {
                         let row_idx = block.start_row + i as u32;
-                        if row_idx < row_start || row_idx >= row_end { continue; }
+                        if row_idx < row_start || row_idx >= cell_row_hi { continue; }
                         // ROOT-003/ROOT-032对齐：隐藏行/列不绘制文字（从render_sheet_preview
                         // 迁移而来，此前viewport路径的文字渲染循环缺少这两个判断，是本次
                         // 系统排查发现的第六处渲染缺口）。
@@ -1647,7 +1690,7 @@ impl<'a> CalcTileRenderer<'a> {
                             pivot_row_label_text(&pivot, item.depth, &item.node.value)
                         };
                         let display_owned: String = if is_compact && item.depth > 0 && !display_owned.is_empty() {
-                            format!("{}{}", "  ".repeat(item.depth as usize), display_owned)
+                            display_owned
                         } else {
                             display_owned
                         };
@@ -1662,9 +1705,15 @@ impl<'a> CalcTileRenderer<'a> {
                                 && pivot.node_state.iter().any(|(c, q, s)| !*c && *q == item.path && *s);
                             let row_is_expanded = !row_is_collapsed && !item.node.is_subtotal
                                 && item.node.children.iter().any(|c| !c.is_subtotal);
+                            let indent_px: f32 = if is_compact { pivot_indent_px(item.depth as u32, total_h) } else { 0.0 };
+                            let slot_px: f32 = if is_compact && pivot.row_field_names.len() > 1
+                                && !(item.node.is_subtotal && item.node.value.is_empty())
+                            { pivot_icon_size(total_h) + 6.0 } else { 0.0 };
+                            let upp = text_avail_w / pw.max(1.0);
                             let (text_cell_x, text_avail_w) = if row_is_collapsed || row_is_expanded
                             {
                                 let sz = pivot_icon_size(total_h);
+                                let px = px + indent_px;
                                 let bx = px + 3.0;
                                 let by = py + (total_h - sz) / 2.0;
                                 let mut bp = tiny_skia::Paint::default();
@@ -1687,10 +1736,10 @@ impl<'a> CalcTileRenderer<'a> {
                                     pixmap.stroke_path(&path, &bp, &stk, tiny_skia::Transform::identity(), None);
                                 }
                                 let unit_per_px = text_avail_w / pw.max(1.0);
-                                let shift = (sz + 6.0) * unit_per_px;
+                                let shift = (indent_px + sz + 6.0) * unit_per_px;
                                 (text_cell_x + shift, (text_avail_w - shift).max(1.0))
                             } else {
-                                (text_cell_x, text_avail_w)
+                                (text_cell_x + (indent_px + slot_px) * upp, (text_avail_w - (indent_px + slot_px) * upp).max(1.0))
                             };
                             let text_cell_h: f32 = (0..label_rows)
                                 .map(|k| row_height_at(sheet, sheet_row_start + k, cfg))
@@ -2260,15 +2309,16 @@ impl<'a> CalcTileRenderer<'a> {
             let dst_h = (chart.height_pt * PT_TO_PX * scale).round() as u32;
             if dst_w == 0 || dst_h == 0 { continue; }
             // 透视图:叠加字段按钮(上下带);非透视图/查不到透视表走原路径
-            let rgba_opt = match crate::chart_pivot_buttons::pivot_chart_button_specs(self.workbook, chart) {
-                Some((pb, _)) => crate::chart_pivot_buttons::render_chart_with_pivot_buttons_rgba(chart, dst_w, dst_h, scale, &pb).map(|(r, _)| r),
+            let pb_opt = crate::chart_pivot_buttons::pivot_chart_button_specs(self.workbook, chart).map(|(pb, _)| pb);
+            let key = crate::chart_render::chart_cache_key(0, chart.id, &format!("{:?}|{:?}", chart, pb_opt), dst_w, dst_h, scale);
+            let rgba = match crate::chart_render::chart_cache_get_or_render(key, || match &pb_opt {
+                Some(pb) => crate::chart_pivot_buttons::render_chart_with_pivot_buttons_rgba(chart, dst_w, dst_h, scale, pb).map(|(r, _)| r),
                 None => crate::chart_render::render_chart_to_rgba_scaled(chart, dst_w, dst_h, scale),
-            };
-            let rgba = match rgba_opt {
+            }) {
                 Some(r) => r,
                 None => continue,
             };
-            blit_floating(&mut pixmap, &rgba, dst_x, dst_y, dst_w, dst_h);
+            blit_floating(&mut pixmap, &rgba[..], dst_x, dst_y, dst_w, dst_h);
         }
         // 统计图(chartEx):与普通图同一套坐标换算,叠在普通图之上
         for sc in &sheet.floating_stat_charts {
@@ -2277,11 +2327,12 @@ impl<'a> CalcTileRenderer<'a> {
             let dst_w = (sc.width_pt * PT_TO_PX * scale).round() as u32;
             let dst_h = (sc.height_pt * PT_TO_PX * scale).round() as u32;
             if dst_w == 0 || dst_h == 0 { continue; }
-            let rgba = match crate::stat_chart_render::render_stat_chart_to_rgba(&sc.model, dst_w, dst_h, scale) {
+            let key = crate::chart_render::chart_cache_key(1, sc.id, &format!("{:?}", sc.model), dst_w, dst_h, scale);
+            let rgba = match crate::chart_render::chart_cache_get_or_render(key, || crate::stat_chart_render::render_stat_chart_to_rgba(&sc.model, dst_w, dst_h, scale)) {
                 Some(r) => r,
                 None => continue,
             };
-            blit_floating(&mut pixmap, &rgba, dst_x, dst_y, dst_w, dst_h);
+            blit_floating(&mut pixmap, &rgba[..], dst_x, dst_y, dst_w, dst_h);
         }
 
         // autoFilter筛选下拉按钮渲染（从render_sheet_preview迁移，ROOT-050修复）。

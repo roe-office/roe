@@ -14,6 +14,50 @@ use roe_parser::RoeDocument;
 use crate::error::set_last_error;
 use crate::handle;
 
+/// v402: 文字编辑目标编码。slide_idx 高位为 0 时是幻灯片下标(行为不变);
+/// 高位置位时 = 0x8000_0000 | (master << 16) | (layout + 1),layout+1 为 0 表示母版本身。
+pub const MASTER_TARGET_FLAG: u32 = 0x8000_0000;
+
+pub fn master_target(master: u32, layout: i32) -> u32 {
+    MASTER_TARGET_FLAG | ((master & 0x7FFF) << 16) | (((layout + 1) as u32) & 0xFFFF)
+}
+
+macro_rules! target_shapes_mut {
+    ($pres:expr, $idx:expr) => {{
+        let idx: u32 = $idx;
+        if idx & 0x8000_0000 != 0 {
+            let mi = ((idx >> 16) & 0x7FFF) as usize;
+            let lc = (idx & 0xFFFF) as usize;
+            let m = $pres.master_slides.get_mut(mi).ok_or_else(|| format!("master_idx={mi} 越界"))?;
+            if lc == 0 {
+                &mut m.shapes
+            } else {
+                &mut m.layouts.get_mut(lc - 1).ok_or_else(|| format!("layout_idx={} 越界", lc - 1))?.shapes
+            }
+        } else {
+            &mut $pres.slides.get_mut(idx as usize).ok_or_else(|| format!("slide_idx={idx} 越界"))?.shapes
+        }
+    }};
+}
+
+macro_rules! target_shapes {
+    ($pres:expr, $idx:expr) => {{
+        let idx: u32 = $idx;
+        if idx & 0x8000_0000 != 0 {
+            let mi = ((idx >> 16) & 0x7FFF) as usize;
+            let lc = (idx & 0xFFFF) as usize;
+            let m = $pres.master_slides.get(mi).ok_or_else(|| format!("master_idx={mi} 越界"))?;
+            if lc == 0 {
+                &m.shapes
+            } else {
+                &m.layouts.get(lc - 1).ok_or_else(|| format!("layout_idx={} 越界", lc - 1))?.shapes
+            }
+        } else {
+            &$pres.slides.get(idx as usize).ok_or_else(|| format!("slide_idx={idx} 越界"))?.shapes
+        }
+    }};
+}
+
 pub(crate) fn para_len(p: &Paragraph) -> usize {
     p.runs.iter().map(|r| r.text.len()).sum()
 }
@@ -189,12 +233,8 @@ where
         let RoeDocument::Impress(pres) = &mut entry.doc else {
             return Err("非 Impress 文档".to_string());
         };
-        let slide = pres
-            .slides
-            .get_mut(slide_idx as usize)
-            .ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
-        let shape = slide
-            .shapes
+        let shapes = target_shapes_mut!(pres, slide_idx);
+        let shape = shapes
             .iter_mut()
             .find(|s| s.id == shape_id)
             .ok_or_else(|| format!("shape_id={shape_id} 不存在"))?;
@@ -233,8 +273,8 @@ fn insert_with_hint(handle: u64, slide_idx: u32, shape_id: u32, para: usize, off
         let RoeDocument::Impress(pres) = &mut entry.doc else {
             return Err("not impress".to_string());
         };
-        let slide = pres.slides.get_mut(slide_idx as usize).ok_or_else(|| format!("slide_idx={slide_idx} out of range"))?;
-        let shape = slide.shapes.iter_mut().find(|s| s.id == shape_id).ok_or_else(|| format!("shape_id={shape_id} not found"))?;
+        let shapes = target_shapes_mut!(pres, slide_idx);
+        let shape = shapes.iter_mut().find(|s| s.id == shape_id).ok_or_else(|| format!("shape_id={shape_id} not found"))?;
         let hint = shape.placeholder.as_ref().and_then(|p| p.hint_style.clone());
         match &mut shape.content {
             roe_model::impress::ShapeContent::Text(paras) => {
@@ -316,12 +356,8 @@ pub extern "C" fn roe_impress_text_is_empty(handle: u64, slide_idx: u32, shape_i
         let RoeDocument::Impress(pres) = &entry.doc else {
             return Err("非 Impress 文档".to_string());
         };
-        let slide = pres
-            .slides
-            .get(slide_idx as usize)
-            .ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
-        let shape = slide
-            .shapes
+        let shapes = target_shapes!(pres, slide_idx);
+        let shape = shapes
             .iter()
             .find(|s| s.id == shape_id)
             .ok_or_else(|| format!("shape_id={shape_id} 不存在"))?;
@@ -429,6 +465,7 @@ pub extern "C" fn roe_impress_insert_textbox(
                 ins_t: None,
                 ins_b: None,
                 vert: if vertical { TextVert::EaVert } else { TextVert::Horizontal },
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -599,8 +636,8 @@ where
         let mut renderer = roe_impress::slide_renderer::SlideRenderer::new_with_fonts(1.0, 1.0, fc);
         let res = (|| {
             let RoeDocument::Impress(pres) = &entry.doc else { return Err("非 Impress 文档".to_string()); };
-            let slide = pres.slides.get(slide_idx as usize).ok_or_else(|| format!("slide_idx={slide_idx} 越界"))?;
-            let shape = slide.shapes.iter().find(|s| s.id == shape_id).ok_or_else(|| format!("shape_id={shape_id} 不存在"))?;
+            let shapes = target_shapes!(pres, slide_idx);
+            let shape = shapes.iter().find(|s| s.id == shape_id).ok_or_else(|| format!("shape_id={shape_id} 不存在"))?;
             f(&mut renderer, shape, &pres.styles)
         })();
         entry.impress_font_registry = Some(renderer.take_fonts());
@@ -624,7 +661,7 @@ fn str_to_ptr(name: &str, res: Result<String, String>) -> *mut c_char {
 fn v320o_hint_shape(sh: &roe_model::impress::Shape) -> Option<roe_model::impress::Shape> {
     let ph = sh.placeholder.as_ref()?;
     if !roe_impress::placeholder_hints::is_placeholder_empty(sh) { return None; }
-    let text = roe_impress::placeholder_hints::hint_text_for_ph_type(ph.ph_type.as_deref());
+    let text: String = ph.hint_text.clone().unwrap_or_else(|| roe_impress::placeholder_hints::hint_text_for_ph_type(ph.ph_type.as_deref()).to_string());
     let hs = ph.hint_style.as_ref();
     let run = roe_model::writer::Run {
         text: text.to_string(),
@@ -832,8 +869,8 @@ pub fn paste_paras(paras: &mut Vec<Paragraph>, para: usize, offset: usize, frags
 fn read_range_paras<R>(handle: u64, slide_idx: u32, shape_id: u32, f: impl Fn(&Vec<Paragraph>) -> Result<R, String>) -> Result<R, String> {
     let r = handle::with_entry(handle, |entry| {
         let RoeDocument::Impress(pres) = &entry.doc else { return Err("not impress".to_string()); };
-        let slide = pres.slides.get(slide_idx as usize).ok_or_else(|| "slide out of range".to_string())?;
-        let shape = slide.shapes.iter().find(|s| s.id == shape_id).ok_or_else(|| "shape missing".to_string())?;
+        let shapes = target_shapes!(pres, slide_idx);
+        let shape = shapes.iter().find(|s| s.id == shape_id).ok_or_else(|| "shape missing".to_string())?;
         match &shape.content {
             roe_model::impress::ShapeContent::Text(ps) => f(ps),
             _ => Err("not a text shape".to_string()),
@@ -1311,5 +1348,72 @@ mod cell_edit_tests_v319t {
         // failed edit leaves cell unchanged
         assert!(edit_cell_in_table(&mut t, 0, 0, |ps| delete_char(ps, 0, 0, true)).is_err());
         assert!(edit_cell_in_table(&mut t, 9, 9, |ps| insert_text(ps, 0, 0, "x")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests_v402_master_text {
+    use super::*;
+
+    fn first_text_ph(h: u64, li: usize) -> u32 {
+        let mut id = 0u32;
+        let _ = handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &e.doc {
+                if let Some(s) = p.master_slides[0].layouts[li].shapes.iter().find(|s| {
+                    s.placeholder.is_some() && matches!(s.content, roe_model::impress::ShapeContent::Text(_))
+                }) {
+                    id = s.id;
+                }
+            }
+            Ok::<(), String>(())
+        });
+        id
+    }
+
+    fn layout_text(h: u64, li: usize, id: u32) -> String {
+        let mut out = String::new();
+        let _ = handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &e.doc {
+                if let Some(s) = p.master_slides[0].layouts[li].shapes.iter().find(|s| s.id == id) {
+                    if let roe_model::impress::ShapeContent::Text(ps) = &s.content {
+                        for para in ps { for r in &para.runs { out.push_str(&r.text); } }
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        });
+        out
+    }
+
+    #[test]
+    fn master_target_insert_and_readback() {
+        let h = crate::document::roe_new_document(3);
+        let id = first_text_ph(h, 1);
+        assert!(id > 0, "layout 1 应有文字占位符");
+        let t = master_target(0, 1);
+        assert_eq!(roe_impress_text_is_empty(h, t, id), 1);
+        let p = roe_impress_text_insert(h, t, id, 0, 0, b"abc".as_ptr(), 3);
+        assert!(!p.is_null(), "母版目标插入应成功");
+        assert_eq!(roe_impress_text_is_empty(h, t, id), 0);
+        assert_eq!(layout_text(h, 1, id), "abc");
+    }
+
+    #[test]
+    fn master_target_out_of_range_errors() {
+        let h = crate::document::roe_new_document(3);
+        assert_eq!(roe_impress_text_is_empty(h, master_target(9, 0), 1), -1);
+        assert_eq!(roe_impress_text_is_empty(h, master_target(0, 999), 1), -1);
+    }
+
+    #[test]
+    fn slide_target_unchanged() {
+        let h = crate::document::roe_new_document(3);
+        let id = roe_impress_insert_textbox(h, 0, 10.0, 10.0, 100.0, 30.0, false);
+        assert!(id >= 0);
+        assert_eq!(roe_impress_text_is_empty(h, 0, id as u32), 1);
+        let p = roe_impress_text_insert(h, 0, id as u32, 0, 0, b"xy".as_ptr(), 2);
+        assert!(!p.is_null());
+        assert_eq!(roe_impress_text_is_empty(h, 0, id as u32), 0);
+        assert_eq!(roe_impress_text_is_empty(h, 9999, 1), -1);
     }
 }

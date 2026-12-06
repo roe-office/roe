@@ -16,7 +16,7 @@ fn insert_blank_after(pres: &mut Presentation, after: usize) -> usize {
         let s = &pres.slides[r];
         (s.master_idx, s.background.clone(), s.layout_shapes.clone(), r + 1)
     };
-    let slide = Slide { layout_idx: None,
+    let slide = Slide { hidden: false, layout_idx: None,
         shapes: vec![],
         master_idx,
         animation_tree: Default::default(),
@@ -54,6 +54,54 @@ fn ph_family(ty: &str) -> &'static str {
         "subTitle" | "body" | "obj" | "" => "B",
         _ => "O",
     }
+}
+
+/// v404: 刷新所有幻灯片占位符的 hint_text(取自所属版式占位符首段非空文字)。
+/// 只写 hint_text,不动位置/text_body/hint_style/文字。layout_idx 为 None 的幻灯片跳过。
+/// 返回被改动的占位符数。
+pub(crate) fn refresh_hint_texts(pres: &mut Presentation) -> usize {
+    let mut changed = 0usize;
+    for si in 0..pres.slides.len() {
+        let li = match pres.slides[si].layout_idx { Some(l) => l, None => continue };
+        let mi = pres.slides[si].master_idx.unwrap_or(0);
+        let layout_ph: Vec<Shape> = match pres.master_slides.get(mi).and_then(|m| m.layouts.get(li)) {
+            Some(l) => l.shapes.iter().filter(|x| x.placeholder.is_some()).cloned().collect(),
+            None => continue,
+        };
+        let mut used = vec![false; layout_ph.len()];
+        for sh in pres.slides[si].shapes.iter_mut() {
+            let (ty, ix) = match sh.placeholder.as_ref() {
+                Some(info) => (info.ph_type.clone().unwrap_or_default(), info.index.unwrap_or(0)),
+                None => continue,
+            };
+            let mut found = (0..layout_ph.len()).find(|&i| !used[i] && ph_key(&layout_ph[i]) == Some((ty.clone(), ix)));
+            if found.is_none() {
+                found = (0..layout_ph.len()).find(|&i| {
+                    !used[i] && layout_ph[i].placeholder.as_ref().and_then(|p| p.ph_type.clone()).unwrap_or_default() == ty
+                });
+            }
+            if found.is_none() {
+                found = (0..layout_ph.len()).find(|&i| {
+                    !used[i] && ph_family(&layout_ph[i].placeholder.as_ref().and_then(|p| p.ph_type.clone()).unwrap_or_default()) == ph_family(&ty)
+                });
+            }
+            let Some(i) = found else { continue };
+            used[i] = true;
+            let new_text = match &layout_ph[i].content {
+                roe_model::impress::ShapeContent::Text(ps) => ps.iter()
+                    .map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                    .find(|t| !t.trim().is_empty()),
+                _ => None,
+            };
+            if let Some(info) = sh.placeholder.as_mut() {
+                if info.hint_text != new_text {
+                    info.hint_text = new_text;
+                    changed += 1;
+                }
+            }
+        }
+    }
+    changed
 }
 
 fn shape_text_empty(s: &Shape) -> bool {
@@ -115,11 +163,13 @@ pub(crate) fn apply_layout(pres: &mut Presentation, slide_idx: usize, layout_idx
                 sh.position = l.position.clone();
                 if let roe_model::impress::ShapeContent::Text(_) = &sh.content {
                     sh.text_body = l.text_body.clone();
+                    sh.text_body.lst_style_xml = None; // v405: 幻灯片不继承版式的 lstStyle 原文
                 }
                 if let (Some(dst), Some(src)) = (sh.placeholder.as_mut(), l.placeholder.as_ref()) {
                     dst.ph_type = src.ph_type.clone();
                     dst.index = src.index;
                     dst.hint_style = src.hint_style.clone();
+                    dst.hint_text = match &l.content { roe_model::impress::ShapeContent::Text(ps) => ps.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect::<String>()).find(|t| !t.trim().is_empty()), _ => None }.map(|t| t.to_string());
                 }
             }
             None => {
@@ -152,6 +202,28 @@ fn delete_at(pres: &mut Presentation, idx: usize) -> Result<i32, String> {
     }
     pres.slides.remove(idx);
     Ok(idx as i32)
+}
+
+fn set_hidden_at(pres: &mut Presentation, idx: usize, hidden: bool) -> Result<i32, String> {
+    let slide = pres.slides.get_mut(idx).ok_or_else(|| format!("idx={idx} 越界"))?;
+    slide.hidden = hidden;
+    Ok(hidden as i32)
+}
+
+fn hidden_at(pres: &Presentation, idx: usize) -> Result<i32, String> {
+    let slide = pres.slides.get(idx).ok_or_else(|| format!("idx={idx} 越界"))?;
+    Ok(slide.hidden as i32)
+}
+
+fn hidden_list_json(pres: &Presentation) -> String {
+    let v: Vec<String> = pres
+        .slides
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.hidden)
+        .map(|(i, _)| i.to_string())
+        .collect();
+    format!("[{}]", v.join(","))
 }
 
 fn duplicate_at(pres: &mut Presentation, idx: usize) -> Result<i32, String> {
@@ -286,6 +358,18 @@ pub extern "C" fn roe_impress_set_slide_layout(handle: u64, slide_idx: u32, layo
     finish("roe_impress_set_slide_layout", result)
 }
 
+/// v404: 刷新所有幻灯片占位符的提示文字(来自版式)。返回改动数,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_impress_refresh_hints(handle: u64) -> i32 {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &mut entry.doc else {
+            return Err("not impress".to_string());
+        };
+        Ok(refresh_hint_texts(pres) as i32)
+    });
+    finish("roe_impress_refresh_hints", result)
+}
+
 /// 删除第 idx 页。只剩一页时拒绝。成功返回被删下标，失败 -1。
 #[no_mangle]
 pub extern "C" fn roe_impress_delete_slide(handle: u64, idx: u32) -> i32 {
@@ -310,6 +394,51 @@ pub extern "C" fn roe_impress_duplicate_slide(handle: u64, idx: u32) -> i32 {
     finish("roe_impress_duplicate_slide", result)
 }
 
+/// 设置第 idx 页是否隐藏(hidden != 0 为隐藏)。成功返回新状态 0/1,失败 -1。
+/// 撤销由前台 begin_edit/commit_edit 事务负责。
+#[no_mangle]
+pub extern "C" fn roe_impress_set_slide_hidden(handle: u64, idx: u32, hidden: i32) -> i32 {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &mut entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        set_hidden_at(pres, idx as usize, hidden != 0)
+    });
+    finish("roe_impress_set_slide_hidden", result)
+}
+
+/// 查询第 idx 页是否隐藏。返回 0/1,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_impress_slide_hidden(handle: u64, idx: u32) -> i32 {
+    let result = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        hidden_at(pres, idx as usize)
+    });
+    finish("roe_impress_slide_hidden", result)
+}
+
+/// 全部隐藏页的下标,JSON 数组(如 "[1,3]",无隐藏页为 "[]")。失败返回 null。
+#[no_mangle]
+pub extern "C" fn roe_impress_hidden_slides(handle: u64) -> *mut std::os::raw::c_char {
+    let r = handle::with_entry(handle, |entry| {
+        let RoeDocument::Impress(pres) = &entry.doc else {
+            return Err("非 Impress 文档".to_string());
+        };
+        Ok(hidden_list_json(pres))
+    });
+    let json = match r {
+        None => { set_last_error("roe_impress_hidden_slides: 无效句柄".to_string()); return std::ptr::null_mut(); }
+        Some(Err(m)) => { set_last_error(format!("roe_impress_hidden_slides: {m}")); return std::ptr::null_mut(); }
+        Some(Ok(j)) => j,
+    };
+    match std::ffi::CString::new(json) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -325,6 +454,53 @@ mod layout_tests {
 
     fn ph_types(p: &Presentation, i: usize) -> Vec<String> {
         p.slides[i].shapes.iter().filter_map(|s| s.placeholder.as_ref().and_then(|x| x.ph_type.clone())).collect()
+    }
+
+    fn hidden_json(h: u64) -> String {
+        let p = roe_impress_hidden_slides(h);
+        assert!(!p.is_null());
+        unsafe { std::ffi::CString::from_raw(p).into_string().unwrap() }
+    }
+
+    #[test]
+    fn v394_set_and_query_slide_hidden() {
+        let h = roe_new_document(3);
+        assert_eq!(roe_impress_insert_slide(h, 0), 1);
+        assert_eq!(roe_impress_insert_slide(h, 1), 2);
+        assert_eq!(roe_impress_slide_hidden(h, 1), 0);
+        assert_eq!(hidden_json(h), "[]");
+        assert_eq!(roe_impress_set_slide_hidden(h, 1, 1), 1);
+        assert_eq!(roe_impress_slide_hidden(h, 1), 1);
+        assert_eq!(roe_impress_set_slide_hidden(h, 1, 1), 1, "重复设置幂等");
+        assert_eq!(roe_impress_set_slide_hidden(h, 2, 5), 1, "非 0 视为隐藏");
+        assert_eq!(hidden_json(h), "[1,2]");
+        assert_eq!(roe_impress_set_slide_hidden(h, 1, 0), 0);
+        assert_eq!(hidden_json(h), "[2]");
+        read(h, |p| {
+            assert!(!p.slides[0].hidden);
+            assert!(!p.slides[1].hidden);
+            assert!(p.slides[2].hidden);
+        });
+        handle::remove(h);
+    }
+
+    #[test]
+    fn v394_slide_hidden_out_of_range_and_bad_handle() {
+        let h = roe_new_document(3);
+        assert_eq!(roe_impress_set_slide_hidden(h, 9, 1), -1);
+        assert_eq!(roe_impress_slide_hidden(h, 9), -1);
+        handle::remove(h);
+        assert_eq!(roe_impress_slide_hidden(h, 0), -1);
+        assert!(roe_impress_hidden_slides(h).is_null());
+    }
+
+    #[test]
+    fn v394_duplicate_keeps_hidden() {
+        let h = roe_new_document(3);
+        assert_eq!(roe_impress_set_slide_hidden(h, 0, 1), 1);
+        assert_eq!(roe_impress_duplicate_slide(h, 0), 1);
+        assert_eq!(hidden_json(h), "[0,1]");
+        handle::remove(h);
     }
 
     #[test]

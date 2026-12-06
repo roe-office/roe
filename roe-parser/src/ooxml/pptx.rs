@@ -32,6 +32,24 @@ use roe_model::impress::{
 use roe_model::writer::{Paragraph, Run};
 use roe_model::style::Alignment;
 
+/// v405: lstStyle 内部 XML 是否可原样透传:非空、无 r:embed/xmlns、所有标签都是 a: 前缀。
+fn v405_lst_ok(inner: &str) -> bool {
+    if inner.trim().is_empty() || inner.contains("r:embed") || inner.contains("xmlns") {
+        return false;
+    }
+    let mut rest = inner;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i + 1..];
+        let first = rest.chars().next().unwrap_or('>');
+        if first == '/' || first == '!' || first == '?' { continue; }
+        let name: String = rest.chars()
+            .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+            .collect();
+        if !name.starts_with("a:") { return false; }
+    }
+    true
+}
+
 // ─── 内部中间结构（解析阶段用）──────────────────────────────────────────────
 
 /// slideLayout 中每个 placeholder 的默认文字样式
@@ -74,6 +92,9 @@ struct PlaceholderCandidate {
     has_real_run: bool,
     position: Transform,
     style: LayoutPhStyle,
+    fill: Option<FillStyle>, // ROE-MOD(v375): RPPT-020C 占位符形状填充继承
+    grad_raw: Option<(Vec<(f32, Color)>, RawGradKind, bool)>, // ROE-MOD(v375): RPPT-020C
+    grad_center: Option<(f32, f32)>, // ROE-MOD(v375): RPPT-020C
 }
 
 /// PPTX-4：占位符类型的 fallback 映射表，对应 pptx-glimpse computed/placeholders.ts 的 fallback type 表。
@@ -735,6 +756,9 @@ impl PptxParser {
                             has_real_run,
                             position: raw.position,
                             style,
+                            fill: raw.fill.clone(), // ROE-MOD(v375): RPPT-020C
+                            grad_raw: raw.grad_raw.clone(), // ROE-MOD(v375): RPPT-020C
+                            grad_center: raw.grad_center, // ROE-MOD(v375): RPPT-020C
                         });
                     }
                 }
@@ -811,7 +835,7 @@ impl PptxParser {
                             if let Some(im) = master_theme_images.get(&midx) {
                                 effective_theme_images = im.clone();
                             }
-                            if let Ok(raw_shapes) = parse_raw_shapes(&master_xml) {
+                            if let Ok(raw_shapes) = parse_raw_shapes(&master_xml, &effective_theme_colors, &effective_clr_map) { // ROE-MOD(v375): RPPT-020C
                                 master_candidates = extract_ph_candidates(raw_shapes);
                             }
                             // PROOT bullet: 解析 master 的 <p:txStyles>，供段落 bullet 继承使用。
@@ -866,7 +890,7 @@ impl PptxParser {
                     if let Some(ovr) = parse_clr_map_ovr(&layout_xml) {
                         effective_clr_map = ovr;
                     }
-                    if let Ok(raw_shapes) = parse_raw_shapes(&layout_xml) {
+                    if let Ok(raw_shapes) = parse_raw_shapes(&layout_xml, &effective_theme_colors, &effective_clr_map) { // ROE-MOD(v375): RPPT-020C
                         layout_candidates = extract_ph_candidates(raw_shapes);
                     }
                     // layout 自己的图片关系在 layout_rels_xml 里（上面已经读取过，
@@ -970,7 +994,14 @@ impl PptxParser {
                 .collect();
             combined_layout_shapes.extend(resolved_layout_shapes);
 
-            slides.push(Slide { layout_idx: resolved_layout_idx,
+            // v394: <p:sld show="0"> => hidden
+            let slide_hidden = xml.find("<p:sld")
+                .and_then(|s| xml[s..].find('>').map(|e| &xml[s..s + e]))
+                .map_or(false, |tag| {
+                    tag.contains("show=\"0\"") || tag.contains("show=\"false\"")
+                        || tag.contains("show='0'") || tag.contains("show='false'")
+                });
+            slides.push(Slide { hidden: slide_hidden, layout_idx: resolved_layout_idx,
                 shapes,
                 master_idx: resolved_master_idx, // PPTX-1：已接通 slide->layout->master 链
                 animation_tree: AnimationNode::default(),
@@ -1209,6 +1240,12 @@ fn parse_slide_xml_shapes(
     // 独立状态量，不复用in_prst_geom（含义不同：custGeom没有prst/adj，
     // 只有直接的路径点数据）。
     let mut in_cust_geom = false;   // <a:custGeom>
+    // ROE-MOD(v374): RPPT-011 custGeom guide 收集与求值结果
+    let mut cust_gd: Vec<(String, String)> = Vec::new();
+    let mut cust_gd_ctx: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    // ROE-MOD(v373): RPPT-009 组填充继承
+    let mut in_grp_solid = false;      // grpSpPr 内的 <a:solidFill>
+    let mut cur_sp_grp_fill = false;   // 当前 sp 的 spPr 里写了 <a:grpFill/>
     let mut in_cust_path = false;   // <a:path>（pathLst下唯一关心的子元素）
     let mut in_move_to = false;     // <a:moveTo>，下一个<a:pt>是MoveTo目标点
     let mut in_line_to = false;     // <a:lnTo>，下一个<a:pt>是LineTo目标点
@@ -1274,6 +1311,10 @@ fn parse_slide_xml_shapes(
     let mut cur_gs_scheme_slot: Option<String> = None;
     let mut cur_gs_mods: Vec<(String, i32)> = Vec::new();
     let mut cur_gs_alpha: Option<i32> = None;
+    let mut in_gs_srgb_clr = false; // ROE-MOD(v375): RPPT-020 srgbClr 带 shade/satMod 等子元素
+    let mut cur_gs_srgb_base: Option<Color> = None; // ROE-MOD(v375): RPPT-020
+    let mut in_ln_ref_clr = false; // ROE-MOD(v375): RPPT-022 lnRef 内带子元素的 schemeClr
+    let mut cur_lnref_mods: Vec<(String, i32)> = Vec::new(); // ROE-MOD(v375): RPPT-022
     let mut cur_grad_rotate_with_shape: bool = true;
     #[allow(non_snake_case)]
     let mut in_txBody = false;  // <p:txBody>
@@ -1351,6 +1392,7 @@ fn parse_slide_xml_shapes(
     let mut cur_shape: Option<RawShape> = None;
     let mut cur_paras: Vec<Paragraph> = Vec::new();
     let mut cur_body_pr = roe_model::impress::TextBodyProps::default();
+    let mut v405_lst_start: Option<usize> = None;
     let mut cur_runs: Vec<Run> = Vec::new();
     let mut cur_text = String::new();
     // PROOT-004 followup: <a:pPr algn="..."> 段落级对齐方式，之前完全未解析
@@ -1392,11 +1434,18 @@ fn parse_slide_xml_shapes(
     let mut cur_para_bullet_color: Option<Color> = None;
 
     let mut shape_counter: u32 = 1;
+    // ROE-MOD(v372): 相机旋转(orthographicFront 且仅 rev)按平面旋转处理,WPS 同
+    let mut in_camera = false;
+    let mut cam_ortho = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 match e.local_name().as_ref() {
+                    b"camera" if in_spPr => {
+                        in_camera = true;
+                        cam_ortho = attr_str(e, b"prst").as_deref() == Some("orthographicFront");
+                    }
                     b"sp" => {
                         in_sp = true;
                         cur_shape = Some(RawShape::default());
@@ -1607,12 +1656,23 @@ fn parse_slide_xml_shapes(
                     // PROOT-012: <a:custGeom>，与prstGeom是spPr下互斥的兄弟标签。
                     b"custGeom" if in_spPr => {
                         in_cust_geom = true;
+                        cust_gd.clear(); cust_gd_ctx.clear(); // ROE-MOD(v374): RPPT-011
                     }
                     // <a:pathLst>本身不需要单独状态，直接进子元素<a:path>。
                     b"path" if in_cust_geom => {
                         in_cust_path = true;
-                        cur_cust_path_w = attr_f32(e, b"w").unwrap_or(0.0).max(1.0);
-                        cur_cust_path_h = attr_f32(e, b"h").unwrap_or(0.0).max(1.0);
+                        // ROE-MOD(v374): RPPT-011 先求值 custGeom 的 guide;path 没写 w/h 时按规范用形状 EMU 尺寸作路径坐标系
+                        let (gw_emu, gh_emu): (f64, f64) = match cur_shape.as_ref() {
+                            Some(s) => (s.position.extent.0 as f64 * 12700.0, s.position.extent.1 as f64 * 12700.0),
+                            None => (0.0, 0.0),
+                        };
+                        if !cust_gd.is_empty() {
+                            cust_gd_ctx = roe_model::custgeom_eval::eval_guides_dyn(&cust_gd, gw_emu, gh_emu);
+                        }
+                        let pw_attr = attr_f32(e, b"w").unwrap_or(0.0);
+                        let ph_attr = attr_f32(e, b"h").unwrap_or(0.0);
+                        cur_cust_path_w = if pw_attr > 0.0 { pw_attr } else if gw_emu > 0.0 { gw_emu as f32 } else { 1.0 };
+                        cur_cust_path_h = if ph_attr > 0.0 { ph_attr } else if gh_emu > 0.0 { gh_emu as f32 } else { 1.0 };
                         cur_cust_path_cmds.clear();
                     }
                     b"moveTo" if in_cust_path => {
@@ -1631,7 +1691,7 @@ fn parse_slide_xml_shapes(
                     }
                     // PPTX-12: <a:gradFill rotWithShape="...">，rotWithShape
                     // 缺省为 true（LOK/OO 均确认此默认值）。
-                    b"gradFill" if in_spPr => {
+                    b"gradFill" if in_spPr && !in_ln => { // ROE-MOD(v375): RPPT-020B 描边里的 gradFill 不覆盖形状填充渐变
                         in_grad_fill = true;
                         cur_gradient_stops.clear();
                         cur_grad_center = None;
@@ -1655,7 +1715,7 @@ fn parse_slide_xml_shapes(
                             let c = parse_hex_color(&hex);
                             if in_patt_fg_sh { patt_sh_fg = Some(c); }
                             else if in_patt_bg_sh { patt_sh_bg = Some(c); }
-                            else { cur_gradient_stops.push((cur_gs_pos, c)); }
+                            else { cur_gradient_stops.push((cur_gs_pos, c)); in_gs_srgb_clr = true; cur_gs_srgb_base = Some(c); cur_gs_mods.clear(); } // ROE-MOD(v375): RPPT-020
                         }
                     }
                     // v316: 描边颜色（带 alpha 子元素时是 Start 事件）
@@ -1698,6 +1758,12 @@ fn parse_slide_xml_shapes(
                     b"gs" if in_gs_lst => {
                         in_gs = true;
                         cur_gs_pos = (attr_i32(e, b"pos").unwrap_or(0).max(0) as f32) / 100000.0;
+                    }
+                    // v405: 记录 <a:lstStyle> 内部起点,End 时切原文
+                    b"lstStyle" if in_txBody => {
+                        if e.name().as_ref() == b"a:lstStyle" {
+                            v405_lst_start = Some(reader.buffer_position() as usize);
+                        }
                     }
                     b"txBody" if in_sp => {
                         in_txBody = true;
@@ -1931,14 +1997,28 @@ fn parse_slide_xml_shapes(
                             if let Some(fv) = attr_str(e, b"flipV") { s.flip_v = Some(fv == "1" || fv.eq_ignore_ascii_case("true")); }
                         }
                     }
+                    b"schemeClr" if in_ln_ref => { // ROE-MOD(v375): RPPT-022 lnRef 的 schemeClr 带 shade 等子元素(Start 事件)
+                        if let Some(slot) = attr_str(e, b"val") {
+                            style_line_color = Some(theme_colors.get(normalize_scheme_color_slot(&slot, clr_map)).copied()
+                                .unwrap_or(Color { r: 0x4F, g: 0x81, b: 0xBD, a: 255 }));
+                            in_ln_ref_clr = true;
+                            cur_lnref_mods.clear();
+                        }
+                    }
                     b"schemeClr" if in_gs => {
                         in_gs_scheme_clr = true;
                         cur_gs_scheme_slot = attr_str(e, b"val");
                         cur_gs_mods.clear();
                         cur_gs_alpha = None;
                     }
+                    b"solidFill" if in_grp_sp_pr => { in_grp_solid = true; } // ROE-MOD(v373): RPPT-009
                     b"solidFill" if in_spPr => {
                         // srgbClr/sysClr 在子元素 Empty 里处理
+                    }
+                    b"schemeClr" if in_outer_shdw => { // ROE-MOD(v373): RPPT-017 阴影 schemeClr(带 alpha 子元素时是 Start)
+                        if let Some(slot) = attr_str(e, b"val") {
+                            cur_shdw_color = Some(theme_colors.get(normalize_scheme_color_slot(&slot, clr_map)).copied().unwrap_or(Color { r: 0, g: 0, b: 0, a: 255 }));
+                        }
                     }
                     // PROOT-SCHEMECLR-MODS-START: 形状自身spPr下的
                     // <a:schemeClr val="X">带mods子元素（非自闭合）写法，
@@ -1946,7 +2026,7 @@ fn parse_slide_xml_shapes(
                     // Empty分支完全相同（in_spPr && !in_grad_fill && !in_ln），
                     // quick-xml对同一个<a:schemeClr>标签只会触发其中一种
                     // 事件（有子元素→Start+End，无子元素→Empty），不会冲突。
-                    b"schemeClr" if in_spPr && !in_grad_fill && !in_ln => {
+                    b"schemeClr" if in_spPr && !in_grad_fill && !in_ln && !in_outer_shdw => { // ROE-MOD(v373): RPPT-017
                         in_shape_fill_scheme_clr = true;
                         cur_shape_fill_slot = attr_str(e, b"val");
                         cur_shape_fill_mods.clear();
@@ -2003,6 +2083,45 @@ fn parse_slide_xml_shapes(
 
             Ok(Event::Empty(ref e)) => {
                 match e.local_name().as_ref() {
+                    b"rot" if in_spPr && in_camera && cam_ortho => {
+                        // ROE-MOD(v372): a:camera/a:rot rev 当形状旋转(仅 lat=lon=0,且 xfrm 没写 rot)
+                        if attr_i32(e, b"lat").unwrap_or(0) == 0 && attr_i32(e, b"lon").unwrap_or(0) == 0 {
+                            if let Some(rev) = attr_i32(e, b"rev") {
+                                if let Some(ref mut sh) = cur_shape {
+                                    if sh.rot.is_none() { sh.rot = Some((21600000 - rev.rem_euclid(21600000)) % 21600000); } // 相机逆时针 = 画面顺时针,取反
+                                }
+                            }
+                        }
+                    }
+                    // v397: 形状级 <a:blipFill> 内自闭合的 <a:blip/> 与 <a:tile/> 走 Event::Empty。
+                    b"blip" if in_shape_blip_fill => {
+                        if let Some(ref mut s) = cur_shape {
+                            if let Some(rid) = attr_str(e, b"embed") {
+                                if let Some(bytes) = image_map.get(&rid) {
+                                    s.fill = Some(FillStyle::Picture(roe_model::common::ImageData {
+                                        data: bytes.clone(),
+                                        mime: sniff_image_mime(bytes),
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    // v397: <a:tile> 把已读到的 Picture 升级为 PictureTiled(blip 在 tile 之前出现)。
+                    b"tile" if in_shape_blip_fill => {
+                        if let Some(ref mut s) = cur_shape {
+                            if let Some(FillStyle::Picture(img)) = s.fill.clone() {
+                                s.fill = Some(FillStyle::PictureTiled {
+                                    image: img,
+                                    tile_offset_x: attr_i32(e, b"tx").unwrap_or(0) as f32 / 12700.0,
+                                    tile_offset_y: attr_i32(e, b"ty").unwrap_or(0) as f32 / 12700.0,
+                                    tile_scale_x: attr_i32(e, b"sx").unwrap_or(100000) as f32 / 100000.0,
+                                    tile_scale_y: attr_i32(e, b"sy").unwrap_or(100000) as f32 / 100000.0,
+                                    tile_align: attr_str(e, b"algn").unwrap_or_else(|| "tl".to_string()),
+                                });
+                            }
+                        }
+                    }
                     // PROOT-V87: <p:style><a:fillRef idx="N"><a:schemeClr val="lt1"/>
                     // </a:fillRef></p:style>。当schemeClr没有shade/tint/satMod等
                     // 子元素修饰时（纯色引用，无任何调整），quick-xml会把它解析成
@@ -2079,20 +2198,20 @@ fn parse_slide_xml_shapes(
                     // in_cubic_to/in_quad_to哪个在true决定。四者互斥（同一时刻
                     // 只会有一个是true，各自的Start/End事件严格配对）。
                     b"pt" if in_move_to => {
-                        let x = attr_f32(e, b"x").unwrap_or(0.0);
-                        let y = attr_f32(e, b"y").unwrap_or(0.0);
+                        let x = attr_str(e, b"x").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
+                        let y = attr_str(e, b"y").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
                         cur_cust_path_cmds.push(roe_model::common::PathCommand::MoveTo { x, y });
                     }
                     b"pt" if in_line_to => {
-                        let x = attr_f32(e, b"x").unwrap_or(0.0);
-                        let y = attr_f32(e, b"y").unwrap_or(0.0);
+                        let x = attr_str(e, b"x").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
+                        let y = attr_str(e, b"y").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
                         cur_cust_path_cmds.push(roe_model::common::PathCommand::LineTo { x, y });
                     }
                     // cubicBezTo: 3个pt依次是控制点1/控制点2/终点。前两个先暂存，
                     // 第三个（终点）到达时才拼出完整的CubicTo命令push。
                     b"pt" if in_cubic_to => {
-                        let x = attr_f32(e, b"x").unwrap_or(0.0);
-                        let y = attr_f32(e, b"y").unwrap_or(0.0);
+                        let x = attr_str(e, b"x").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
+                        let y = attr_str(e, b"y").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
                         match cubic_to_pt_idx {
                             0 => { cubic_to_pts[0] = (x, y); cubic_to_pt_idx = 1; }
                             1 => { cubic_to_pts[1] = (x, y); cubic_to_pt_idx = 2; }
@@ -2109,8 +2228,8 @@ fn parse_slide_xml_shapes(
                     }
                     // quadBezTo: 2个pt依次是控制点/终点。
                     b"pt" if in_quad_to => {
-                        let x = attr_f32(e, b"x").unwrap_or(0.0);
-                        let y = attr_f32(e, b"y").unwrap_or(0.0);
+                        let x = attr_str(e, b"x").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
+                        let y = attr_str(e, b"y").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)).unwrap_or(0.0); // ROE-MOD(v374): RPPT-011
                         match quad_to_pt_idx {
                             0 => { quad_to_ctrl_pt = (x, y); quad_to_pt_idx = 1; }
                             _ => {
@@ -2124,6 +2243,31 @@ fn parse_slide_xml_shapes(
                         }
                     }
                     // <a:close/>总是自闭合。
+                    b"arcTo" if in_cust_path => {
+                        // ROE-MOD(v373): RPPT-010 custGeom arcTo(仅数字参数;guide 名跳过)。
+                        // 圆心 = 当前点 - (wR*cos(stAng), hR*sin(stAng)),角度为 1/60000 度原始单位
+                        let wr = attr_str(e, b"wR").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)); // ROE-MOD(v374): RPPT-011
+                        let hr = attr_str(e, b"hR").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)); // ROE-MOD(v374): RPPT-011
+                        let st = attr_str(e, b"stAng").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)); // ROE-MOD(v374): RPPT-011
+                        let sw = attr_str(e, b"swAng").map(|t| roe_model::custgeom_eval::token_f32(&cust_gd_ctx, &t)); // ROE-MOD(v374): RPPT-011
+                        if let (Some(wr), Some(hr), Some(st), Some(sw)) = (wr, hr, st, sw) {
+                            use roe_model::common::PathCommand as PC;
+                            let rad = |a: f32| (a as f64 / 60000.0).to_radians();
+                            let (px, py): (f32, f32) = match cur_cust_path_cmds.last() {
+                                Some(PC::MoveTo { x, y }) | Some(PC::LineTo { x, y }) => (*x, *y),
+                                Some(PC::CubicTo { x, y, .. }) => (*x, *y),
+                                Some(PC::QuadTo { x, y, .. }) => (*x, *y),
+                                Some(PC::ArcTo { cx, cy, rx, ry, start_deg, sweep_deg }) => {
+                                    let e_ang = rad(*start_deg + *sweep_deg);
+                                    (*cx + *rx * e_ang.cos() as f32, *cy + *ry * e_ang.sin() as f32)
+                                }
+                                _ => (0.0, 0.0),
+                            };
+                            let cx = px - wr * rad(st).cos() as f32;
+                            let cy = py - hr * rad(st).sin() as f32;
+                            cur_cust_path_cmds.push(PC::ArcTo { cx, cy, rx: wr, ry: hr, start_deg: st, sweep_deg: sw });
+                        }
+                    }
                     b"close" if in_cust_path => {
                         cur_cust_path_cmds.push(roe_model::common::PathCommand::Close);
                     }
@@ -2314,6 +2458,12 @@ fn parse_slide_xml_shapes(
                     }
                     // PPTX-11 part5：<a:gd name="adjN" fmla="val N"/>，adj覆盖值。
                     // 解析失败（非 "val N" 形式的公式）静默跳过，该 adj 保留默认值。
+                    // ROE-MOD(v374): RPPT-011 custGeom 内的 <a:gd> 先收集,在 <a:path> 开始时统一求值
+                    b"gd" if in_cust_geom => {
+                        if let (Some(name), Some(fmla)) = (attr_str(e, b"name"), attr_str(e, b"fmla")) {
+                            cust_gd.push((name.to_string(), fmla.to_string()));
+                        }
+                    }
                     b"gd" if in_av_lst => {
                         if let Some(ref mut s) = cur_shape {
                             if let (Some(name), Some(fmla)) =
@@ -2350,7 +2500,15 @@ fn parse_slide_xml_shapes(
                             if in_patt_fg_sh { patt_sh_fg = Some(c); } else { patt_sh_bg = Some(c); }
                         }
                     }
-                    b"srgbClr" if in_spPr && !in_grad_fill && !in_ln => {
+                    b"grpFill" if in_spPr => { cur_sp_grp_fill = true; } // ROE-MOD(v373): RPPT-009
+                    b"srgbClr" if in_grp_solid && in_grp_sp_pr => { // ROE-MOD(v373): RPPT-009 组纯色写入栈顶
+                        if let Some(g) = group_stack.last_mut() {
+                            if let Some(hex) = attr_str(e, b"val") {
+                                g.fill = Some(FillStyle::Solid(parse_hex_color(&hex)));
+                            }
+                        }
+                    }
+                    b"srgbClr" if in_spPr && !in_grad_fill && !in_ln && !in_outer_shdw => { // ROE-MOD(v373): RPPT-017
                         if let Some(ref mut s) = cur_shape {
                             if let Some(hex) = attr_str(e, b"val") {
                                 s.fill = Some(FillStyle::Solid(parse_hex_color(&hex)));
@@ -2358,7 +2516,7 @@ fn parse_slide_xml_shapes(
                         }
                     }
                     // schemeClr：从主题颜色表查找
-                    b"schemeClr" if in_spPr && !in_grad_fill && !in_ln => {
+                    b"schemeClr" if in_spPr && !in_grad_fill && !in_ln && !in_outer_shdw => { // ROE-MOD(v373): RPPT-017
                         if let Some(ref mut s) = cur_shape {
                             if let Some(slot) = attr_str(e, b"val") {
                                 let color = theme_colors.get(normalize_scheme_color_slot(&slot, clr_map)).copied().unwrap_or(Color { r: 0x4F, g: 0x81, b: 0xBD, a: 255 });
@@ -2471,7 +2629,13 @@ fn parse_slide_xml_shapes(
                     // <a:outerShdw><a:srgbClr><a:alpha val="43000"/></a:srgbClr></a:outerShdw>，
                     // ST_PositiveFixedPercentage，43000=43%。必须放在in_outer_shdw分支之后，
                     // 不能和in_spPr场景下其他alpha用途混淆（此处专属于阴影颜色透明度）。
-                    b"shade" | b"tint" | b"satMod" | b"lumMod" | b"lumOff" if in_gs_scheme_clr => {
+                    b"shade" | b"tint" | b"satMod" | b"lumMod" | b"lumOff" if in_ln_ref_clr => { // ROE-MOD(v375): RPPT-022
+                        if let Some(v) = attr_i32(e, b"val") {
+                            let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                            cur_lnref_mods.push((name, v));
+                        }
+                    }
+                    b"shade" | b"tint" | b"satMod" | b"lumMod" | b"lumOff" if in_gs_scheme_clr || in_gs_srgb_clr => { // ROE-MOD(v375): RPPT-020
                         if let Some(v) = attr_i32(e, b"val") {
                             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                             cur_gs_mods.push((name, v));
@@ -2685,6 +2849,10 @@ fn parse_slide_xml_shapes(
 
             Ok(Event::End(ref e)) => {
                 match e.local_name().as_ref() {
+                    b"camera" if in_camera => {
+                        in_camera = false;
+                        cam_ortho = false;
+                    }
                     b"t" if in_t => {
                         in_t = false;
                     }
@@ -2855,6 +3023,20 @@ fn parse_slide_xml_shapes(
                             ..Default::default()
                         });
                     }
+                    // v405: lstStyle 结束,切出内部原文存入 cur_body_pr
+                    b"lstStyle" if v405_lst_start.is_some() => {
+                        let st = v405_lst_start.take().unwrap();
+                        let en = reader.buffer_position() as usize;
+                        if en > st && en <= xml.len() && xml.is_char_boundary(st) && xml.is_char_boundary(en) {
+                            let slice = &xml[st..en];
+                            if let Some(c) = slice.rfind("</") {
+                                let inner = &slice[..c];
+                                if v405_lst_ok(inner) {
+                                    cur_body_pr.lst_style_xml = Some(format!("<a:lstStyle>{}</a:lstStyle>", inner));
+                                }
+                            }
+                        }
+                    }
                     b"txBody" if in_txBody => {
                         in_txBody = false;
                         if let Some(ref mut s) = cur_shape {
@@ -2914,6 +3096,15 @@ fn parse_slide_xml_shapes(
                     // alpha都为空（理论上不会发生，无mods的<a:schemeClr>
                     // 会触发Empty而非Start+End），行为等价于1983行附近
                     // 现有Empty分支的逻辑（同样的base色查找+unwrap_or兜底）。
+                    b"schemeClr" if in_ln_ref_clr => { // ROE-MOD(v375): RPPT-022
+                        in_ln_ref_clr = false;
+                        if let Some(c) = style_line_color {
+                            if !cur_lnref_mods.is_empty() {
+                                style_line_color = Some(apply_color_mods(c, &cur_lnref_mods));
+                            }
+                        }
+                        cur_lnref_mods.clear();
+                    }
                     b"schemeClr" if in_gs_scheme_clr => {
                         in_gs_scheme_clr = false;
                         if let Some(slot) = cur_gs_scheme_slot.take() {
@@ -2985,6 +3176,21 @@ fn parse_slide_xml_shapes(
                     // 把dist/dir/blurRad+颜色+alpha一次性写入cur_shape.outer_shdw_raw。
                     // 颜色缺省（<a:outerShdw>内没有任何颜色子元素，理论上不应发生，
                     // OOXML规范里颜色是必需子元素，纯防御性兜底）时用不透明黑色。
+                    b"solidFill" if in_grp_solid => { in_grp_solid = false; } // ROE-MOD(v373): RPPT-009
+                    b"srgbClr" if in_gs_srgb_clr => { // ROE-MOD(v375): RPPT-020 结束时应用 mods，保留已回填的 alpha
+                        in_gs_srgb_clr = false;
+                        if let Some(base) = cur_gs_srgb_base.take() {
+                            if !cur_gs_mods.is_empty() {
+                                if let Some(last) = cur_gradient_stops.last_mut() {
+                                    let a = last.1.a;
+                                    let mut c = apply_color_mods(base, &cur_gs_mods);
+                                    c.a = a;
+                                    last.1 = c;
+                                }
+                            }
+                        }
+                        cur_gs_mods.clear();
+                    }
                     b"srgbClr" if in_shape_fill_srgb => { in_shape_fill_srgb = false; }
                     b"srgbClr" if in_ln_srgb => { in_ln_srgb = false; }
                     b"outerShdw" if in_outer_shdw => {
@@ -3086,6 +3292,9 @@ fn parse_slide_xml_shapes(
                                             x1: x1 * sx, y1: y1 * sy,
                                             x: x * sx, y: y * sy,
                                         },
+                                    // ROE-MOD(v373): RPPT-010 ArcTo 按 path 的 w/h 缩放
+                                    roe_model::common::PathCommand::ArcTo { cx, cy, rx, ry, start_deg, sweep_deg } =>
+                                        roe_model::common::PathCommand::ArcTo { cx: cx * sx, cy: cy * sy, rx: rx * sx, ry: ry * sy, start_deg, sweep_deg },
                                     // ArcTo理论上不会出现在custGeom手写路径里（这是
                                     // preset_geometry公式表求值的产物），custGeom XML
                                     // 里对应的是同样带圆心/半径参数的<a:arcTo>标签，
@@ -3094,7 +3303,10 @@ fn parse_slide_xml_shapes(
                                     other => other,
                                 })
                                 .collect();
-                            s.cust_geom_path = Some(scaled);
+                            // ROE-MOD(v373): RPPT-010 多个 <a:path> 累加,不再被最后一个覆盖
+                            let mut acc_path = s.cust_geom_path.take().unwrap_or_default();
+                            acc_path.extend(scaled);
+                            s.cust_geom_path = Some(acc_path);
                         } else {
                             cur_cust_path_cmds.clear();
                         }
@@ -3105,6 +3317,13 @@ fn parse_slide_xml_shapes(
                     b"sp" if in_sp => {
                         in_sp = false;
                         if let Some(mut raw) = cur_shape.take() {
+                            // ROE-MOD(v373): RPPT-009 <a:grpFill/> 沿组栈从内到外取第一个有填充的组
+                            if cur_sp_grp_fill && raw.fill.is_none() {
+                                for g in group_stack.iter().rev() {
+                                    if let Some(f) = g.fill.clone() { raw.fill = Some(f); break; }
+                                }
+                            }
+                            cur_sp_grp_fill = false;
                             // PROOT-002 lnRef线宽fallback: shape自身<a:ln>没写w属性
                             // （raw.ln_width仍为None）、但<p:style><a:lnRef idx="N">写了idx时，
                             // 去主题lnStyleLst按1-based clamp查表补全ln_width。之后原有的
@@ -3221,6 +3440,12 @@ fn parse_slide_xml_shapes(
                                     // 真实格式，供空占位符提示文字渲染复用（见model层
                                     // PlaceholderHintStyle文档注释、设计方案文档九、节）。
                                     raw.ph_hint_style = Some(layout_style.clone());
+                                    // ROE-MOD(v375): RPPT-020C slide 自身没有填充时继承版式/母版占位符的填充
+                                    if raw.fill.is_none() && raw.grad_raw.is_none() {
+                                        raw.fill = candidate.fill.clone();
+                                        raw.grad_raw = candidate.grad_raw.clone();
+                                        raw.grad_center = candidate.grad_center;
+                                    }
                                     if let RawContent::Text(ref mut paras) = raw.content {
                                         for para in paras.iter_mut() {
                                             for run in para.runs.iter_mut() {
@@ -3398,14 +3623,14 @@ fn parse_slide_xml_shapes(
                                     }
                                 }
                             }
-                            if raw.fill.is_none() {
+                            if raw.fill.is_none() && raw.fill_ref_idx != Some(0) { // v372: fillRef idx=0 即无填充,sp 与 cxnSp 一致(endParaRPr-newline-textsize 的 rightBrace)
                                 if let Some(c) = style_fill_color {
                                     raw.fill = Some(FillStyle::Solid(c));
                                 }
                             }
                             // v383: spPr 没写任何填充、没有 <p:style><a:fillRef>、非占位符 => 无填充。
                             // 否则渲染层会套 accent1 半透明兜底(tdf129372 公式文本框蓝底)。
-                            if raw.fill.is_none() && raw.grad_raw.is_none() && raw.fill_ref_idx.is_none() && raw.ph.is_none() {
+                            if raw.fill.is_none() && raw.grad_raw.is_none() && (raw.fill_ref_idx.is_none() || raw.fill_ref_idx == Some(0)) && raw.ph.is_none() {
                                 raw.fill = Some(FillStyle::None);
                             }
                             if raw.stroke.is_none() && !raw.ln_no_fill {
@@ -3807,6 +4032,7 @@ fn raw_to_shape(
             anchor:      s.anchor.clone(),
             vert:        s.vert,
         }),
+        hint_text: None,
     });
 
     // PPTX-12: gradFill 的角度换算，延后到这里做（需要 raw.rot/flip_h/flip_v，
@@ -4695,7 +4921,19 @@ fn parse_master_txstyles(xml: &str, theme_colors: &HashMap<String, Color>, clr_m
 
 /// 解析 slide/master XML，只返回原始 RawShape 列表（不做 ph 继承和最终转换）。
 /// 用于从 master 提取 ph_positions map。
-fn parse_raw_shapes(xml: &str) -> Result<Vec<RawShape>, ParseError> {
+fn parse_raw_shapes(xml: &str, theme_colors: &HashMap<String, Color>, clr_map: &HashMap<String, String>) -> Result<Vec<RawShape>, ParseError> { // ROE-MOD(v375): RPPT-020C
+    let mut in_g_fill = false;
+    let mut in_ln_g = false;
+    let mut in_g_gs = false;
+    let mut in_g_clr = false;
+    let mut g_pos: f32 = 0.0;
+    let mut g_stops: Vec<(f32, Color)> = Vec::new();
+    let mut g_kind: Option<RawGradKind> = None;
+    let mut g_center: Option<(f32, f32)> = None;
+    let mut g_rot: bool = true;
+    let mut g_base: Option<Color> = None;
+    let mut g_mods: Vec<(String, i32)> = Vec::new();
+    let mut g_alpha: Option<i32> = None;
     // PPTX-17：补上 <p:txBody> / run 解析，此前本函数从不读文字内容，
     // 导致 master/layout 层占位符候选（PlaceholderCandidate.style）永远是默认值，
     // PPTX-4 的样式继承（font_size/bold/italic/color/font_family）实际从未生效。
@@ -4777,6 +5015,38 @@ fn parse_raw_shapes(xml: &str) -> Result<Vec<RawShape>, ParseError> {
                         }
                     }
                     b"spPr" if in_sp || in_pic => { in_spPr = true; }
+                    b"ln" if in_spPr => { in_ln_g = true; } // ROE-MOD(v375): RPPT-020C
+                    b"gradFill" if in_spPr && !in_ln_g => { // ROE-MOD(v375): RPPT-020C
+                        in_g_fill = true;
+                        g_stops.clear();
+                        g_kind = None;
+                        g_center = None;
+                        g_rot = attr_str(e, b"rotWithShape").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(true);
+                    }
+                    b"gs" if in_g_fill => {
+                        in_g_gs = true;
+                        g_pos = (attr_i32(e, b"pos").unwrap_or(0).max(0) as f32) / 100000.0;
+                    }
+                    b"srgbClr" if in_g_gs => {
+                        if let Some(hex) = attr_str(e, b"val") {
+                            g_base = Some(parse_hex_color(&hex));
+                            g_mods.clear();
+                            g_alpha = None;
+                            in_g_clr = true;
+                        }
+                    }
+                    b"schemeClr" if in_g_gs => {
+                        if let Some(slot) = attr_str(e, b"val") {
+                            g_base = Some(theme_colors.get(normalize_scheme_color_slot(&slot, clr_map)).copied().unwrap_or(Color { r: 0x4F, g: 0x81, b: 0xBD, a: 255 }));
+                            g_mods.clear();
+                            g_alpha = None;
+                            in_g_clr = true;
+                        }
+                    }
+                    b"path" if in_g_fill => {
+                        let path_type = attr_str(e, b"path").unwrap_or_else(|| "rect".to_string());
+                        g_kind = Some(RawGradKind::Path { path_type });
+                    }
                     // PPTX-7 followup：第三处占位符继承专用解析路径（parse_raw_shapes）此前未处理
                     // <a:xfrm rot/flipH/flipV>，导致 master/layout 占位符的旋转信息解析不出来。
                     // 与主解析函数（parse_slide_xml_shapes）的对应分支保持同样的读取方式。
@@ -4903,6 +5173,39 @@ fn parse_raw_shapes(xml: &str) -> Result<Vec<RawShape>, ParseError> {
                             let ph_idx = attr_u32(e, b"idx");
                             s.ph = Some((ph_type, ph_idx));
                         }
+                    }
+                    b"srgbClr" if in_g_gs => { // ROE-MOD(v375): RPPT-020C
+                        if let Some(hex) = attr_str(e, b"val") {
+                            g_stops.push((g_pos, parse_hex_color(&hex)));
+                        }
+                    }
+                    b"schemeClr" if in_g_gs => {
+                        if let Some(slot) = attr_str(e, b"val") {
+                            let c = theme_colors.get(normalize_scheme_color_slot(&slot, clr_map)).copied().unwrap_or(Color { r: 0x4F, g: 0x81, b: 0xBD, a: 255 });
+                            g_stops.push((g_pos, c));
+                        }
+                    }
+                    b"shade" | b"tint" | b"satMod" | b"lumMod" | b"lumOff" if in_g_clr => {
+                        if let Some(v) = attr_i32(e, b"val") {
+                            let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                            g_mods.push((name, v));
+                        }
+                    }
+                    b"alpha" if in_g_clr => { g_alpha = attr_i32(e, b"val"); }
+                    b"lin" if in_g_fill => {
+                        let raw_angle = attr_i32(e, b"ang").unwrap_or(0);
+                        g_kind = Some(RawGradKind::Linear { raw_angle });
+                    }
+                    b"path" if in_g_fill => {
+                        let path_type = attr_str(e, b"path").unwrap_or_else(|| "rect".to_string());
+                        g_kind = Some(RawGradKind::Path { path_type });
+                    }
+                    b"fillToRect" if in_g_fill => {
+                        let l = attr_i32(e, b"l").unwrap_or(0) as f32;
+                        let t = attr_i32(e, b"t").unwrap_or(0) as f32;
+                        let r = attr_i32(e, b"r").unwrap_or(0) as f32;
+                        let b = attr_i32(e, b"b").unwrap_or(0) as f32;
+                        g_center = Some(((l + (100000.0 - r)) / 200000.0, (t + (100000.0 - b)) / 200000.0));
                     }
                     // xfrm 是常见的自闭合空标签写法（<a:xfrm rot="..." flipH="1"/>，
                     // 无 off/ext 子元素时），quick-xml 触发 Empty 事件而非 Start 事件，
@@ -5079,6 +5382,30 @@ fn parse_raw_shapes(xml: &str) -> Result<Vec<RawShape>, ParseError> {
                             s.content = RawContent::Text(cur_paras.drain(..).collect());
                         }
                     }
+                    b"srgbClr" | b"schemeClr" if in_g_clr => { // ROE-MOD(v375): RPPT-020C
+                        in_g_clr = false;
+                        if let Some(base) = g_base.take() {
+                            let mut c = if g_mods.is_empty() { base } else { apply_color_mods(base, &g_mods) };
+                            if let Some(a) = g_alpha {
+                                c.a = ((a.clamp(0, 100000) as i64 * 255 + 50000) / 100000) as u8;
+                            }
+                            g_stops.push((g_pos, c));
+                        }
+                        g_mods.clear();
+                        g_alpha = None;
+                    }
+                    b"gs" if in_g_gs => { in_g_gs = false; }
+                    b"gradFill" if in_g_fill => {
+                        in_g_fill = false;
+                        if let Some(ref mut s) = cur_shape {
+                            let kind = g_kind.take().unwrap_or(RawGradKind::Linear { raw_angle: 0 });
+                            s.grad_raw = Some((std::mem::take(&mut g_stops), kind, g_rot));
+                            s.grad_center = g_center.take();
+                        } else {
+                            g_stops.clear();
+                        }
+                    }
+                    b"ln" if in_ln_g => { in_ln_g = false; }
                     b"spPr" if in_spPr => { in_spPr = false; }
                     b"sp" if in_sp => {
                         in_sp = false;

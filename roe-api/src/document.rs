@@ -824,7 +824,7 @@ mod tests_save_document {
     fn make_impress_with_shape() -> RoeDocument {
         use roe_model::impress::{Presentation, Slide, Shape, ShapeGeometry, ShapeStyle, ShapeContent};
         use roe_model::writer::{Paragraph, Run};
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 geometry: ShapeGeometry::Rect,
@@ -964,11 +964,11 @@ mod tests_page_count {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
             slides: vec![
-                Slide { layout_idx: None, shapes: vec![], master_idx: None,
+                Slide { hidden: false, layout_idx: None, shapes: vec![], master_idx: None,
                         animation_tree: AnimationNode::TimingRoot { children: vec![] },
                         transition: None, notes: None,
                         background: None, layout_shapes: vec![] },
-                Slide { layout_idx: None, shapes: vec![], master_idx: None,
+                Slide { hidden: false, layout_idx: None, shapes: vec![], master_idx: None,
                         animation_tree: AnimationNode::TimingRoot { children: vec![] },
                         transition: None, notes: None,
                         background: None, layout_shapes: vec![] },

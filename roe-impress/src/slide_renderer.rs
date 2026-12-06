@@ -68,6 +68,7 @@ impl<'a, 'b> skrifa::outline::OutlinePen for ImpressPen<'a, 'b> {
 }
 
 mod formula_draw;
+mod preset_path_modes; // ROE-MOD(v373)
 
 /// 渲染一个 GlyphRun：遍历其中所有 glyph，逐个用 skrifa 取轮廓并 blit。
 fn render_glyph_run_impress(
@@ -393,7 +394,10 @@ impl SlideRenderer {
 
         let mut layout: parley::Layout<ImpressBrush> = builder.build(text);
         layout.break_all_lines(Some(para_text_w));
-        layout.align(para_align, parley::AlignmentOptions::default());
+        // ROE-MOD(v374): RPPT-008 不换行时 para_text_w 为极大值,Parley 居中/右对齐会算出天文偏移,改由调用方按形状框宽度手动对齐
+        if para_text_w <= 1.0e7 {
+            layout.align(para_align, parley::AlignmentOptions::default());
+        }
         layout
     }
 
@@ -755,6 +759,16 @@ impl SlideRenderer {
             r.flip_v,
             parent_transform,
         );
+        // ROE-MOD(v374): RPPT-018/007 文字变换:抵消组的镜像;净 flipV 为奇数时文字转 180°(flipH 不转)
+        let (gfh_v74, gfv_v74) = GRP_FLIP_V74.with(|c| c.get());
+        let eff_v_v74 = gfv_v74 ^ r.flip_v.unwrap_or(false);
+        let text_base_transform = Self::build_shape_transform(
+            x, y, w, h,
+            Some(r.rotation.unwrap_or(0.0) + if eff_v_v74 { 180.0 } else { 0.0 }),
+            if gfh_v74 { Some(true) } else { None },
+            if gfv_v74 { Some(true) } else { None },
+            parent_transform,
+        );
 
         let opacity = runtime.and_then(|rt| rt.opacity).unwrap_or(1.0) as f32;
         let alpha = (opacity * 255.0) as u8;
@@ -767,9 +781,19 @@ impl SlideRenderer {
         if shape.placeholder.is_some()
             && crate::placeholder_hints::is_placeholder_empty(shape)
         {
-            let hint_text = crate::placeholder_hints::hint_text_for_ph_type(
+            let hint_text: String = shape.placeholder.as_ref().and_then(|p| p.hint_text.clone()).unwrap_or_else(|| crate::placeholder_hints::hint_text_for_ph_type(
                 shape.placeholder.as_ref().and_then(|p| p.ph_type.as_deref()),
-            );
+            ).to_string());
+            // ROE-MOD(v375): RPPT-020C 空占位符先画继承来的填充,再画虚线框
+            if shape.style.fill.is_some() {
+                if let Some(resolved) = Self::shape_fill_color(shape, alpha, theme_colors) {
+                    if let Some(rect) = Rect::from_xywh(x, y, w.max(1.0), h.max(1.0)) {
+                        if let Some(paint) = Self::build_fill_paint(&resolved, x, y, w, h) {
+                            pixmap.fill_rect(rect, &paint, shape_transform, None);
+                        }
+                    }
+                }
+            }
             Self::draw_placeholder_dashed_rect(pixmap, x, y, w, h, scale, shape_transform);
 
             // 攻坚二期：提示文字优先复用该占位符从layout/master匹配到的真实
@@ -812,7 +836,7 @@ impl SlideRenderer {
                 &hint_text_body,
                 x, y, w, h,
                 scale,
-                shape_transform,
+                text_base_transform, // ROE-MOD(v374): RPPT-018
             );
             return;
         }
@@ -927,7 +951,7 @@ impl SlideRenderer {
                             // render_preset_path 文档注释）。
                             ShapeGeometry::PresetPath(cmds) => {
                                 let cmds: &[roe_model::common::PathCommand] = group_scaled_cmds.as_deref().unwrap_or(cmds.as_slice());
-                                Self::render_preset_path(pixmap, cmds, x, y, scale, &paint, shape_transform);
+                                Self::render_preset_path_named(Self::geom_name(&shape.geometry), pixmap, cmds, x, y, scale, &paint, shape_transform);
                             }
                             _ => {
                                 pixmap.fill_rect(rect, &paint, shape_transform, None);
@@ -935,6 +959,18 @@ impl SlideRenderer {
                         }
                     }
                 }
+            }
+        }
+
+        // v397: 形状级纹理/平铺图片填充(FillStyle::PictureTiled)。
+        // shape_fill_color 对该变体返回 None,上面的填充块不会处理,这里单独画。
+        if !is_table && !is_group {
+            if let Some(roe_model::common::FillStyle::PictureTiled { image, tile_scale_x, tile_scale_y, .. }) = &shape.style.fill {
+                Self::fill_shape_tiled(
+                    pixmap, &shape.geometry, group_scaled_cmds.as_deref(),
+                    &image.data, *tile_scale_x, *tile_scale_y,
+                    x, y, w, h, scale, alpha, shape_transform,
+                );
             }
         }
 
@@ -954,7 +990,8 @@ impl SlideRenderer {
                 match &shape.geometry {
                     ShapeGeometry::PresetPath(cmds) => {
                         let cmds: &[roe_model::common::PathCommand] = group_scaled_cmds.as_deref().unwrap_or(cmds.as_slice());
-                        Self::render_preset_path_stroke(
+                        Self::render_preset_path_stroke_named(
+                            Self::geom_name(&shape.geometry),
                             pixmap, cmds, x, y, scale,
                             c.r, c.g, c.b, alpha, stroke_style.width * scale,
                             shape_transform,
@@ -1030,6 +1067,8 @@ impl SlideRenderer {
             }
         }
 
+        // ROE-MOD(v373): RPPT-007 文字不随 flipH/flipV 镜像，只保留旋转
+        // ROE-MOD(v374): RPPT-018 text_base_transform 已前移到 shape_transform 之后
         // 文字内容
         if let ShapeContent::Text(paragraphs) = &shape.content {
             // PROOT-1xx (v99): vert（文本框整体排版方向）渲染层接入。
@@ -1051,7 +1090,7 @@ impl SlideRenderer {
             };
 
             if effective_vert == TextVert::Horizontal {
-                self.render_shape_text(pixmap, paragraphs, styles, &shape.text_body, x, y, w, h, scale, shape_transform);
+                self.render_shape_text(pixmap, paragraphs, styles, &shape.text_body, x, y, w, h, scale, text_base_transform);
             } else {
                 // 宽高对调：文字排版换行按对调后的宽度计算，围绕原中心
                 // 重新定位左上角，使对调后的框中心与原框中心重合。
@@ -1080,7 +1119,7 @@ impl SlideRenderer {
                     TextVert::EaVert => 90.0,
                     TextVert::Horizontal => unreachable!(),
                 };
-                let text_transform = shape_transform.post_rotate_at(deg, cx, cy);
+                let text_transform = text_base_transform.post_rotate_at(deg, cx, cy);
 
                 // padding四个方向必须跟着旋转重新映射——render_shape_text
                 // 内部不知道外部做过旋转，只会按未旋转语义把ins_l/r/t/b
@@ -1235,6 +1274,9 @@ impl SlideRenderer {
 
             let child_parent_transform = Transform::from_translate(x, y)
                 .post_concat(shape_transform);
+            // ROE-MOD(v374): RPPT-018 累积组翻转奇偶,递归后恢复
+            let old_flip_v74 = GRP_FLIP_V74.with(|c| c.get());
+            GRP_FLIP_V74.with(|c| c.set((old_flip_v74.0 ^ r.flip_h.unwrap_or(false), old_flip_v74.1 ^ r.flip_v.unwrap_or(false))));
             for child in children {
                 self.render_shape(
                     pixmap, theme_colors, child, styles, None, scale,
@@ -1242,6 +1284,7 @@ impl SlideRenderer {
                     Some((scale_x, scale_y, ch_off_x, ch_off_y)),
                 );
             }
+            GRP_FLIP_V74.with(|c| c.set(old_flip_v74));
         }
     }
 
@@ -1769,6 +1812,9 @@ impl SlideRenderer {
             f32::MAX / 2.0  // 不换行：给 cosmic-text 极大宽度
         };
 
+        // ROE-MOD(v374): RPPT-008 不换行时按形状框真实宽度做居中/右对齐
+        let nowrap_box_w = (w - pad_l - pad_r).max(1.0);
+
         // normAutofit 字号缩放系数（0.0‒1.0）
         let font_scale = match &text_body.autofit {
             TextAutofit::NormAutofit { font_scale, .. } => font_scale.unwrap_or(1.0),
@@ -2117,6 +2163,16 @@ impl SlideRenderer {
             if !paragraphs.iter().next().map(|q| std::ptr::eq(q, para)).unwrap_or(false) { cursor_y += gap_v319h(para.space_before, scale); }
             let draw_y = cursor_y;
             let (dtr, dtg, dtb) = default_color;
+            // ROE-MOD(v374): RPPT-008
+            let nowrap_dx: f32 = if para_text_w > 1.0e7 {
+                let avail = (nowrap_box_w - (para_text_x - text_x)).max(1.0);
+                let lw = layout.width();
+                match para.alignment {
+                    Some(roe_model::style::Alignment::Center) => (avail - lw) / 2.0,
+                    Some(roe_model::style::Alignment::Right) => avail - lw,
+                    _ => 0.0,
+                }
+            } else { 0.0 };
 
             // PROOT bullet 任务D: bullet符号绘制，画在正文第一行之前（段首）。
             // 用独立的小buffer走一遍完整shape流程（cosmic-text没有"画单个
@@ -2166,7 +2222,7 @@ impl SlideRenderer {
                 for line in layout.lines() {
                     for item in line.items() {
                         if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                            render_glyph_run_impress(&glyph_run, &mut pen, para_text_x, draw_y);
+                            render_glyph_run_impress(&glyph_run, &mut pen, para_text_x + nowrap_dx, draw_y); // ROE-MOD(v374): RPPT-008
                         }
                     }
                 }
@@ -2348,7 +2404,7 @@ impl SlideRenderer {
                         // （比只取w或h更保守，避免斜角度时渐变在角落被
                         // 提前clamp到纯色）。
                         let angle_rad = angle.to_radians();
-                        let half_diag = ((w * w + h * h).sqrt()) / 2.0;
+                        let half_diag = ((w * angle_rad.cos()).abs() + (h * angle_rad.sin()).abs()) / 2.0; // ROE-MOD(v375): RPPT-020C 渐变轴取形状在渐变方向上的投影长度
                         let dx = angle_rad.cos() * half_diag;
                         let dy = angle_rad.sin() * half_diag;
                         let start = Point::from_xy(cx - dx, cy - dy);
@@ -2374,6 +2430,63 @@ impl SlideRenderer {
                     paint.shader = s;
                     paint
                 })
+            }
+        }
+    }
+
+    /// v397: 形状级平铺填充(纹理)。瓦片尺寸公式与背景 render_shape_image_tiled 一致:
+    /// 瓦片像素宽 = 原图像素宽 / DPI × 72 × tile_scale × scale。
+    /// 起点取形状左上角 (x,y);Pattern 的坐标空间随 shape_transform 一起变换。
+    fn fill_shape_tiled(
+        pixmap: &mut PixmapMut,
+        geometry: &ShapeGeometry,
+        group_cmds: Option<&[roe_model::common::PathCommand]>,
+        data: &[u8],
+        tile_scale_x: f32, tile_scale_y: f32,
+        x: f32, y: f32, w: f32, h: f32,
+        scale: f32, alpha: u8,
+        shape_transform: Transform,
+    ) {
+        if data.is_empty() { return; }
+        let Ok(dyn_img) = image::load_from_memory(data) else { return };
+        let rgba = dyn_img.to_rgba8();
+        let (iw, ih) = (rgba.width(), rgba.height());
+        let Some(mut pm) = tiny_skia::Pixmap::new(iw, ih) else { return };
+        {
+            let raw = rgba.as_raw();
+            let dst = pm.data_mut();
+            for i in (0..raw.len()).step_by(4) {
+                let a = raw[i + 3] as u32;
+                dst[i] = ((raw[i] as u32 * a) / 255) as u8;
+                dst[i + 1] = ((raw[i + 1] as u32 * a) / 255) as u8;
+                dst[i + 2] = ((raw[i + 2] as u32 * a) / 255) as u8;
+                dst[i + 3] = raw[i + 3];
+            }
+        }
+        let (dpi_x, dpi_y) = Self::probe_image_dpi(data);
+        let sx = 72.0 / dpi_x * tile_scale_x * scale;
+        let sy = 72.0 / dpi_y * tile_scale_y * scale;
+        if !(sx > 0.0 && sy > 0.0) { return; }
+        let mut paint = Paint::default();
+        paint.shader = tiny_skia::Pattern::new(
+            pm.as_ref(),
+            SpreadMode::Repeat,
+            tiny_skia::FilterQuality::Bilinear,
+            alpha as f32 / 255.0,
+            Transform::from_scale(sx, sy).post_translate(x, y),
+        );
+        match geometry {
+            ShapeGeometry::Ellipse => {
+                Self::fill_ellipse(pixmap, x, y, w, h, &paint, shape_transform);
+            }
+            ShapeGeometry::PresetPath(cmds) => {
+                let cmds: &[roe_model::common::PathCommand] = group_cmds.unwrap_or(cmds.as_slice());
+                Self::render_preset_path(pixmap, cmds, x, y, scale, &paint, shape_transform);
+            }
+            _ => {
+                if let Some(rect) = Rect::from_xywh(x, y, w.max(1.0), h.max(1.0)) {
+                    pixmap.fill_rect(rect, &paint, shape_transform, None);
+                }
             }
         }
     }
@@ -2820,6 +2933,60 @@ impl SlideRenderer {
         }
 
         result
+    }
+
+    // ROE-MOD(v373): 预设形状多 <a:path> 的 fill/stroke 分段（RPPT-003）
+    fn geom_name(g: &ShapeGeometry) -> &str {
+        match g {
+            ShapeGeometry::PresetPath(d) => d.preset_name.as_str(),
+            _ => "",
+        }
+    }
+
+    fn seg_filter(name: &str, cmds: &[roe_model::common::PathCommand], for_fill: bool) -> Option<Vec<roe_model::common::PathCommand>> {
+        let segs = preset_path_modes::preset_segments(name)?;
+        let total: usize = segs.iter().map(|s| s.0).sum();
+        if total != cmds.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        for &(n, f, s) in segs {
+            let keep = if for_fill { f } else { s };
+            if keep {
+                out.extend_from_slice(&cmds[i..i + n]);
+            }
+            i += n;
+        }
+        Some(out)
+    }
+
+    fn render_preset_path_named(
+        name: &str,
+        pixmap: &mut PixmapMut,
+        cmds: &[roe_model::common::PathCommand],
+        x: f32, y: f32, scale: f32,
+        paint: &Paint,
+        transform: Transform,
+    ) {
+        match Self::seg_filter(name, cmds, true) {
+            Some(v) => Self::render_preset_path(pixmap, &v, x, y, scale, paint, transform),
+            None => Self::render_preset_path(pixmap, cmds, x, y, scale, paint, transform),
+        }
+    }
+
+    fn render_preset_path_stroke_named(
+        name: &str,
+        pixmap: &mut PixmapMut,
+        cmds: &[roe_model::common::PathCommand],
+        x: f32, y: f32, scale: f32,
+        r: u8, g: u8, b: u8, a: u8, width: f32,
+        transform: Transform,
+    ) {
+        match Self::seg_filter(name, cmds, false) {
+            Some(v) => Self::render_preset_path_stroke(pixmap, &v, x, y, scale, r, g, b, a, width, transform),
+            None => Self::render_preset_path_stroke(pixmap, cmds, x, y, scale, r, g, b, a, width, transform),
+        }
     }
 
     fn render_preset_path(
@@ -4025,7 +4192,7 @@ mod tests {
     }
 
     fn make_slide() -> Slide {
-        Slide { layout_idx: None,
+        Slide { hidden: false, layout_idx: None,
             shapes: vec![
                 Shape {
                     id: 1,
@@ -4128,7 +4295,7 @@ mod tests {
         let mut renderer = SlideRenderer::new(960.0, 540.0);
 
         // 基线：不旋转的宽矩形（200x100），用于产出对比PNG
-        let slide_no_rot = Slide { layout_idx: None,
+        let slide_no_rot = Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 geometry: ShapeGeometry::Rect,
@@ -4225,7 +4392,7 @@ mod tests {
         }
         let png_bytes = src.encode_png().expect("encode png failed");
 
-        let make_slide = |crop_l: f32, crop_t: f32, crop_r: f32, crop_b: f32| Slide { layout_idx: None,
+        let make_slide = |crop_l: f32, crop_t: f32, crop_r: f32, crop_b: f32| Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 geometry: ShapeGeometry::Rect,
@@ -4294,7 +4461,7 @@ mod tests {
             PathCommand::Close,
         ];
 
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 // v181: 测试夹具手工构造的原始路径命令，非真实预设形状求值结果，
@@ -4377,7 +4544,7 @@ mod tests {
             PathCommand::Close,
         ];
 
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 // v181: 测试夹具手工构造的原始路径命令，非真实预设形状求值结果，
@@ -4470,7 +4637,7 @@ mod tests {
             end_cxn: None,
         };
 
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![group],
             master_idx: None,
             animation_tree: AnimationNode::TimingRoot { children: vec![] },
@@ -4542,7 +4709,7 @@ mod tests {
                 end_cxn: None,
             };
 
-            Slide { layout_idx: None,
+            Slide { hidden: false, layout_idx: None,
                 shapes: vec![group],
                 master_idx: None,
                 animation_tree: AnimationNode::TimingRoot { children: vec![] },
@@ -4942,7 +5109,7 @@ mod tests {
             };
             let mut position = Transform::from_rect(400.0, 220.0, 200.0, 100.0);
             position.rotation = rotation;
-            let mut slide = Slide { layout_idx: None,
+            let mut slide = Slide { hidden: false, layout_idx: None,
                 shapes: vec![Shape {
                     id: 30,
                     geometry: ShapeGeometry::Rect,
@@ -5615,4 +5782,9 @@ mod autonum_tests_v319g {
 /// v319h: paragraph gap in pixels from a pt value (space before or after).
 fn gap_v319h(v: Option<f32>, scale: f32) -> f32 {
     v.unwrap_or(0.0).max(0.0) * scale
+}
+
+// ROE-MOD(v374): RPPT-018 组累积翻转奇偶 (flip_h, flip_v)
+thread_local! {
+    static GRP_FLIP_V74: std::cell::Cell<(bool, bool)> = std::cell::Cell::new((false, false));
 }

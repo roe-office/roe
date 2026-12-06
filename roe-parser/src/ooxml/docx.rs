@@ -946,6 +946,15 @@ fn parse_tblppr_attrs(
     }
 }
 
+fn docx_attr_v401(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            return Some(attr.unescape_value().unwrap_or_default().into_owned());
+        }
+    }
+    None
+}
+
 fn parse_hex_color(hex: &str) -> Color {
     let hex = hex.trim_start_matches('#');
     let v = u32::from_str_radix(hex, 16).unwrap_or(0);
@@ -2786,6 +2795,15 @@ fn read_document<R: Read + std::io::Seek>(
     let mut cur_cust_path_h: f32 = 1.0;
     let mut cur_cust_path_cmds: Vec<roe_model::common::PathCommand> = Vec::new();
     let mut wps_fill_color: Option<Color> = None;
+    // v401: 形状图案/图片填充(wps:spPr 内 pattFill/blipFill)
+    let mut in_wps_patt = false;
+    let mut wps_patt_which: u8 = 0; // 0 无 / 1 fgClr / 2 bgClr
+    let mut wps_patt_prst: Option<String> = None;
+    let mut wps_patt_fg: Option<Color> = None;
+    let mut wps_patt_bg: Option<Color> = None;
+    let mut in_wps_blip_fill = false;
+    let mut wps_blip_rid: Option<String> = None;
+    let mut wps_blip_tile: Option<(f32, f32, f32, f32, String)> = None;
     // WROOT-GRAD-01: <a:gradFill> 渐变解析。两阶段处理照抄 pptx.rs 的设计
     // （先收集原始 pos/color/ang，角度换算延后到组装 Shape 时），因为
     // OOXML 子元素顺序不保证 xfrm 一定在 gradFill 之前。第一版简化：
@@ -3021,6 +3039,41 @@ fn read_document<R: Read + std::io::Seek>(
                 }
                 b"a:noFill" if in_ln => {
                     ln_no_fill = true;
+                }
+                b"a:pattFill" if in_wps_sppr => {
+                    in_wps_patt = true;
+                    wps_patt_which = 0;
+                    wps_patt_fg = None;
+                    wps_patt_bg = None;
+                    wps_patt_prst = docx_attr_v401(e, b"prst");
+                }
+                b"a:fgClr" if in_wps_patt => { wps_patt_which = 1; }
+                b"a:bgClr" if in_wps_patt => { wps_patt_which = 2; }
+                b"a:srgbClr" if in_wps_patt && wps_patt_which != 0 => {
+                    if let Some(hex) = docx_attr_v401(e, b"val") {
+                        let c = parse_hex_color(&hex);
+                        if wps_patt_which == 1 { wps_patt_fg = Some(c); } else { wps_patt_bg = Some(c); }
+                    }
+                }
+                b"a:blipFill" if in_wps_sppr => {
+                    in_wps_blip_fill = true;
+                    wps_blip_rid = None;
+                    wps_blip_tile = None;
+                }
+                b"a:blip" if in_wps_blip_fill => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().ends_with(b"embed") {
+                            wps_blip_rid = Some(attr.unescape_value().unwrap_or_default().into_owned());
+                        }
+                    }
+                }
+                b"a:tile" if in_wps_blip_fill => {
+                    let tx: f32 = docx_attr_v401(e, b"tx").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let ty: f32 = docx_attr_v401(e, b"ty").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let sx: f32 = docx_attr_v401(e, b"sx").and_then(|v| v.parse().ok()).unwrap_or(100000.0);
+                    let sy: f32 = docx_attr_v401(e, b"sy").and_then(|v| v.parse().ok()).unwrap_or(100000.0);
+                    let algn = docx_attr_v401(e, b"algn").unwrap_or_else(|| "tl".to_string());
+                    wps_blip_tile = Some((tx / 12700.0, ty / 12700.0, sx / 100000.0, sy / 100000.0, algn));
                 }
                 b"a:gradFill" if in_wps_sppr => {
                     in_grad_fill = true;
@@ -3682,6 +3735,41 @@ fn read_document<R: Read + std::io::Seek>(
                 }
                 b"a:noFill" if in_ln => {
                     ln_no_fill = true;
+                }
+                b"a:pattFill" if in_wps_sppr => {
+                    in_wps_patt = true;
+                    wps_patt_which = 0;
+                    wps_patt_fg = None;
+                    wps_patt_bg = None;
+                    wps_patt_prst = docx_attr_v401(e, b"prst");
+                }
+                b"a:fgClr" if in_wps_patt => { wps_patt_which = 1; }
+                b"a:bgClr" if in_wps_patt => { wps_patt_which = 2; }
+                b"a:srgbClr" if in_wps_patt && wps_patt_which != 0 => {
+                    if let Some(hex) = docx_attr_v401(e, b"val") {
+                        let c = parse_hex_color(&hex);
+                        if wps_patt_which == 1 { wps_patt_fg = Some(c); } else { wps_patt_bg = Some(c); }
+                    }
+                }
+                b"a:blipFill" if in_wps_sppr => {
+                    in_wps_blip_fill = true;
+                    wps_blip_rid = None;
+                    wps_blip_tile = None;
+                }
+                b"a:blip" if in_wps_blip_fill => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref().ends_with(b"embed") {
+                            wps_blip_rid = Some(attr.unescape_value().unwrap_or_default().into_owned());
+                        }
+                    }
+                }
+                b"a:tile" if in_wps_blip_fill => {
+                    let tx: f32 = docx_attr_v401(e, b"tx").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let ty: f32 = docx_attr_v401(e, b"ty").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    let sx: f32 = docx_attr_v401(e, b"sx").and_then(|v| v.parse().ok()).unwrap_or(100000.0);
+                    let sy: f32 = docx_attr_v401(e, b"sy").and_then(|v| v.parse().ok()).unwrap_or(100000.0);
+                    let algn = docx_attr_v401(e, b"algn").unwrap_or_else(|| "tl".to_string());
+                    wps_blip_tile = Some((tx / 12700.0, ty / 12700.0, sx / 100000.0, sy / 100000.0, algn));
                 }
                 b"a:gradFill" if in_wps_sppr => {
                     // 极少见（gradFill 内部必有 gsLst 子元素，理论上不会自闭合），
@@ -4687,7 +4775,38 @@ fn read_document<R: Read + std::io::Seek>(
                                 rotate_with_shape: grad_rot_with_shape,
                             })
                         } else {
-                            wps_fill_color.map(roe_model::common::FillStyle::Solid)
+                            {
+                            let patt_prst_v401 = wps_patt_prst.take();
+                            let patt_fg_v401 = wps_patt_fg.take();
+                            let patt_bg_v401 = wps_patt_bg.take();
+                            let blip_rid_v401 = wps_blip_rid.take();
+                            let blip_tile_v401 = wps_blip_tile.take();
+                            if let Some(bytes) = blip_rid_v401.as_ref().and_then(|rid| images.get(rid)) {
+                                let mime = if bytes.starts_with(&[0x89, b'P']) { "image/png" }
+                                    else if bytes.starts_with(&[0xFF, 0xD8]) { "image/jpeg" }
+                                    else if bytes.starts_with(b"GIF") { "image/gif" }
+                                    else { "image/png" };
+                                let img = roe_model::common::ImageData {
+                                    data: bytes.clone(), mime: mime.to_string(),
+                                    crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+                                };
+                                match blip_tile_v401 {
+                                    Some((tx, ty, sx, sy, algn)) => Some(roe_model::common::FillStyle::PictureTiled {
+                                        image: img, tile_offset_x: tx, tile_offset_y: ty,
+                                        tile_scale_x: sx, tile_scale_y: sy, tile_align: algn,
+                                    }),
+                                    None => Some(roe_model::common::FillStyle::Picture(img)),
+                                }
+                            } else if let Some(prst) = patt_prst_v401 {
+                                Some(roe_model::common::FillStyle::Pattern {
+                                    preset: prst,
+                                    fg: patt_fg_v401.unwrap_or(Color { r: 0, g: 0, b: 0, a: 255 }),
+                                    bg: patt_bg_v401.unwrap_or(Color { r: 255, g: 255, b: 255, a: 255 }),
+                                })
+                            } else {
+                                wps_fill_color.map(roe_model::common::FillStyle::Solid)
+                            }
+                        }
                         };
                         // WROOT-STROKE-01 bugfix: 修正"宽度>0才画"的错误判断——
                         // 真实样本 sw_doc_data__textbox-zorder.docx 有
@@ -4903,7 +5022,38 @@ fn read_document<R: Read + std::io::Seek>(
                                 rotate_with_shape: grad_rot_with_shape,
                             })
                         } else {
-                            wps_fill_color.map(roe_model::common::FillStyle::Solid)
+                            {
+                            let patt_prst_v401 = wps_patt_prst.take();
+                            let patt_fg_v401 = wps_patt_fg.take();
+                            let patt_bg_v401 = wps_patt_bg.take();
+                            let blip_rid_v401 = wps_blip_rid.take();
+                            let blip_tile_v401 = wps_blip_tile.take();
+                            if let Some(bytes) = blip_rid_v401.as_ref().and_then(|rid| images.get(rid)) {
+                                let mime = if bytes.starts_with(&[0x89, b'P']) { "image/png" }
+                                    else if bytes.starts_with(&[0xFF, 0xD8]) { "image/jpeg" }
+                                    else if bytes.starts_with(b"GIF") { "image/gif" }
+                                    else { "image/png" };
+                                let img = roe_model::common::ImageData {
+                                    data: bytes.clone(), mime: mime.to_string(),
+                                    crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+                                };
+                                match blip_tile_v401 {
+                                    Some((tx, ty, sx, sy, algn)) => Some(roe_model::common::FillStyle::PictureTiled {
+                                        image: img, tile_offset_x: tx, tile_offset_y: ty,
+                                        tile_scale_x: sx, tile_scale_y: sy, tile_align: algn,
+                                    }),
+                                    None => Some(roe_model::common::FillStyle::Picture(img)),
+                                }
+                            } else if let Some(prst) = patt_prst_v401 {
+                                Some(roe_model::common::FillStyle::Pattern {
+                                    preset: prst,
+                                    fg: patt_fg_v401.unwrap_or(Color { r: 0, g: 0, b: 0, a: 255 }),
+                                    bg: patt_bg_v401.unwrap_or(Color { r: 255, g: 255, b: 255, a: 255 }),
+                                })
+                            } else {
+                                wps_fill_color.map(roe_model::common::FillStyle::Solid)
+                            }
+                        }
                         };
                         let stroke = if ln_no_fill {
                             None
@@ -5178,6 +5328,9 @@ fn read_document<R: Read + std::io::Seek>(
                     // 结束），这里无需额外动作，只是显式声明该标签已消费，
                     // 避免落入 _ => {} 兜底（虽然效果一样，但便于阅读）。
                 }
+                b"a:pattFill" if in_wps_patt => { in_wps_patt = false; wps_patt_which = 0; }
+                b"a:fgClr" | b"a:bgClr" if in_wps_patt => { wps_patt_which = 0; }
+                b"a:blipFill" if in_wps_blip_fill => { in_wps_blip_fill = false; }
                 b"a:gradFill" if in_grad_fill => { in_grad_fill = false; }
                 b"a:moveTo" if in_move_to => { in_move_to = false; }
                 b"a:lnTo" if in_line_to => { in_line_to = false; }

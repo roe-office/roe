@@ -190,7 +190,7 @@ mod tests {
     use roe_model::impress::{AnimationNode, Slide};
 
     fn empty_slide(master_idx: Option<usize>) -> Slide {
-        Slide { layout_idx: None,
+        Slide { hidden: false, layout_idx: None,
             shapes: vec![],
             master_idx,
             animation_tree: AnimationNode::default(),

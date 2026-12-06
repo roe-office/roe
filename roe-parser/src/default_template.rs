@@ -35,6 +35,7 @@ fn ph(id: u32, ty: &str, idx: u32, x: f32, y: f32, w: f32, h: f32) -> Shape {
             ph_type: Some(ty.to_string()),
             index: Some(idx),
             hint_style: Some(hint_for(ty)),
+            hint_text: None,
         }),
         st_cxn: None,
         end_cxn: None,

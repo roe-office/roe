@@ -503,14 +503,16 @@ fn write_slide_xml(
                 shapes_xml.push_str(&write_table_graphic_frame_xml(shape, table));
             }
             _ => {
-                shapes_xml.push_str(&write_sp_xml(shape));
+                let tile_rid = alloc_tile_rid(shape, media_counter, &mut rid_counter, &mut image_rels, &mut images);
+                shapes_xml.push_str(&write_sp_xml_ex(shape, tile_rid.as_deref()));
             }
         }
     }
 
+    let show_attr = if slide.hidden { " show=\"0\"" } else { "" };
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<p:sld{show_attr} xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
 <p:cSld>{bg_xml}<p:spTree>
 <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
 <p:grpSpPr/>
@@ -613,7 +615,8 @@ fn write_grp_sp_xml(
                 images.extend(imgs);
             }
             _ => {
-                children_xml.push_str(&write_sp_xml(child));
+                let tile_rid = alloc_tile_rid(child, media_counter, rid_counter, &mut image_rels, &mut images);
+                children_xml.push_str(&write_sp_xml_ex(child, tile_rid.as_deref()));
             }
         }
     }
@@ -630,12 +633,43 @@ fn write_grp_sp_xml(
     (xml, image_rels, images)
 }
 
+/// v397: 形状填充是 PictureTiled 时登记媒体 part + rels,返回 rId;否则返回 None。
+fn alloc_tile_rid(
+    shape: &Shape,
+    media_counter: &mut u32,
+    rid_counter: &mut u32,
+    image_rels: &mut Vec<(String, String)>,
+    images: &mut Vec<(String, Vec<u8>)>,
+) -> Option<String> {
+    let pic_img = match &shape.style.fill {
+        Some(FillStyle::PictureTiled { image, .. }) => Some(image),
+        Some(FillStyle::Picture(image)) => Some(image),
+        _ => None,
+    };
+    if let Some(image) = pic_img {
+        let ext = mime_to_ext(&image.mime);
+        let filename = format!("image{}.{}", *media_counter, ext);
+        *media_counter += 1;
+        let rid = format!("rId{rid_counter}");
+        *rid_counter += 1;
+        images.push((format!("ppt/media/{filename}"), image.data.clone()));
+        image_rels.push((rid.clone(), filename));
+        Some(rid)
+    } else {
+        None
+    }
+}
+
 fn write_sp_xml(shape: &Shape) -> String {
+    write_sp_xml_ex(shape, None)
+}
+
+fn write_sp_xml_ex(shape: &Shape, tile_rid: Option<&str>) -> String {
     let (off_ext, prst) = write_xfrm_and_geom(&shape.position, &shape.geometry);
     if shape_is_cxn_v390(shape) {
         return write_cxn_sp_xml(shape, &off_ext, &prst);
     }
-    let fill_xml = write_fill_xml_for_shape(&shape.style.fill, &shape.position);
+    let fill_xml = write_fill_xml_for_shape(&shape.style.fill, &shape.position, tile_rid);
     let stroke_xml = write_stroke_xml_arrows_v390(shape);
     let effect_xml = write_shadow_xml_v316(&shape.style.shadow);
     let av_xml = geometry_av_xml_v316(&shape.geometry);
@@ -966,7 +1000,26 @@ fn color_xml_v315(c: &roe_model::common::Color) -> String {
 /// v315: 形状级填充写出。渐变需要形状的旋转/flip 来反向还原线性角度
 /// （读取公式见 pptx.rs raw_to_shape：flipH → 180°-a；flipV → -a；
 /// rotWithShape 时 + rot；写出按相反顺序还原）。其余填充走 write_fill_xml。
-fn write_fill_xml_for_shape(fill: &Option<FillStyle>, pos: &roe_model::common::Transform) -> String {
+fn write_fill_xml_for_shape(fill: &Option<FillStyle>, pos: &roe_model::common::Transform, tile_rid: Option<&str>) -> String {
+    // v397: 形状级纹理/平铺图片填充;rid 由调用方登记媒体后传入,无 rid 时落到下面的 noFill 保底。
+    if let (Some(FillStyle::PictureTiled { tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, tile_align, .. }), Some(rid)) = (fill, tile_rid) {
+        let algn = match tile_align.as_str() {
+            "tl" | "t" | "tr" | "l" | "ctr" | "r" | "bl" | "b" | "br" => tile_align.as_str(),
+            _ => "tl",
+        };
+        let tx = (*tile_offset_x as f64 * 12700.0).round() as i64;
+        let ty = (*tile_offset_y as f64 * 12700.0).round() as i64;
+        let sx = (*tile_scale_x as f64 * 100000.0).round() as i64;
+        let sy = (*tile_scale_y as f64 * 100000.0).round() as i64;
+        return format!(
+            r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="{rid}"/><a:srcRect/><a:tile tx="{tx}" ty="{ty}" sx="{sx}" sy="{sy}" flip="none" algn="{algn}"/></a:blipFill>"#
+        );
+    }
+    if let (Some(FillStyle::Picture(_)), Some(rid)) = (fill, tile_rid) {
+        return format!(
+            r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="{rid}"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#
+        );
+    }
     match fill {
         Some(FillStyle::Gradient { stops, kind, rotate_with_shape }) if !stops.is_empty() => {
             let mut gs = String::new();
@@ -1131,7 +1184,7 @@ fn write_tx_body(content: &ShapeContent, tb: &roe_model::impress::TextBodyProps)
             for p in paras {
                 paras_xml.push_str(&write_paragraph_xml(p));
             }
-            format!("<p:txBody>{}<a:lstStyle/>{paras_xml}</p:txBody>\n", write_body_pr(tb))
+            format!("<p:txBody>{}{}{paras_xml}</p:txBody>\n", write_body_pr(tb), tb.lst_style_xml.as_deref().unwrap_or("<a:lstStyle/>"))
         }
         // Empty / Image / Chart：不写 txBody（parser 对没有 txBody 的 shape
         // 产出 ShapeContent::Empty，对称）
@@ -1242,7 +1295,7 @@ mod tests {
     }
 
     fn make_slide(shapes: Vec<Shape>) -> Slide {
-        Slide { layout_idx: None,
+        Slide { hidden: false, layout_idx: None,
             shapes,
             master_idx: None,
             animation_tree: AnimationNode::default(),
@@ -1283,6 +1336,35 @@ mod tests {
         let parsed = PptxParser::parse(&bytes).expect("roundtrip parse failed");
         assert!((parsed.slide_size.0 - 720.0).abs() < 0.01);
         assert!((parsed.slide_size.1 - 540.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_v394_roundtrip_slide_hidden() {
+        let mut hidden = make_slide(vec![make_text_shape(1, "H")]);
+        hidden.hidden = true;
+        let prs = make_presentation(vec![
+            make_slide(vec![make_text_shape(1, "A")]),
+            hidden,
+            make_slide(vec![make_text_shape(1, "C")]),
+        ]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let parsed = PptxParser::parse(&bytes).expect("roundtrip parse failed");
+        assert_eq!(parsed.slides.len(), 3);
+        assert!(!parsed.slides[0].hidden);
+        assert!(parsed.slides[1].hidden, "show=0 的页应解析为 hidden");
+        assert!(!parsed.slides[2].hidden);
+    }
+
+    #[test]
+    fn test_v394_visible_slide_has_no_show_attr() {
+        let slide = make_slide(vec![make_text_shape(1, "V")]);
+        let mut mc = 0u32;
+        let (xml, _, _) = write_slide_xml(&slide, &mut mc);
+        assert!(!xml.contains("show="), "可见页不应写 show 属性");
+        let mut hidden = make_slide(vec![make_text_shape(1, "H")]);
+        hidden.hidden = true;
+        let (xml2, _, _) = write_slide_xml(&hidden, &mut mc);
+        assert!(xml2.contains("<p:sld show=\"0\""), "隐藏页应写 show=\"0\"");
     }
 
     const V383_OMML: &str = concat!(
@@ -2945,7 +3027,7 @@ fn w320_csld_part(
     default_bg: bool,
     media_counter: &mut u32,
 ) -> (String, Vec<(String, String)>, Vec<(String, Vec<u8>)>) {
-    let tmp = Slide {
+    let tmp = Slide { hidden: false,
         layout_idx: None,
         shapes: shapes.to_vec(), // v320c2: placeholders written too
         master_idx: None,
@@ -3224,5 +3306,213 @@ mod tests_cxn_rt {
             assert!((x.5.0 - y.5.0).abs() < 0.1 && (x.5.1 - y.5.1).abs() < 0.1
                 && (x.5.2 - y.5.2).abs() < 0.1 && (x.5.3 - y.5.3).abs() < 0.1, "{:?} vs {:?}", x, y);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_v404_master_ph {
+    use super::PptxWriter;
+    use crate::ooxml::pptx::PptxParser;
+    use roe_model::common::{ShapeGeometry, ShapeStyle, Transform};
+    use roe_model::impress::{
+        MasterSlide, PlaceholderInfo, Presentation, Shape, ShapeContent, SlideLayout,
+        SlideLayoutKind, TextBodyProps,
+    };
+    use roe_model::writer::{Paragraph, Run};
+
+    fn ph(id: u32, ty: &str, idx: u32, text: &str, hint: Option<&str>) -> Shape {
+        let paras = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Paragraph {
+                runs: vec![Run { text: text.to_string(), ..Default::default() }],
+                ..Default::default()
+            }]
+        };
+        Shape {
+            id,
+            geometry: ShapeGeometry::Rect,
+            position: Transform::from_rect(10.0 + id as f32 * 5.0, 20.0, 200.0, 80.0),
+            style: ShapeStyle { fill: None, stroke: None, ..Default::default() },
+            content: ShapeContent::Text(paras),
+            text_body: TextBodyProps::default(),
+            placeholder: Some(PlaceholderInfo {
+                ph_type: Some(ty.to_string()),
+                index: Some(idx),
+                hint_style: None,
+                hint_text: hint.map(|h| h.to_string()),
+            }),
+            st_cxn: None,
+            end_cxn: None,
+        }
+    }
+
+    fn build() -> Presentation {
+        let shapes = vec![
+            ph(2, "title", 0, "请输入标题", Some("不应落盘")),
+            ph(3, "body", 13, "", None),
+            ph(4, "body", 14, "", None),
+            ph(5, "obj", 15, "", None),
+            ph(6, "obj", 16, "", None),
+            ph(7, "pic", 17, "", None),
+            ph(8, "chart", 18, "", None),
+            ph(9, "tbl", 19, "", None),
+        ];
+        let layout = SlideLayout {
+            name: "v404".to_string(),
+            kind: SlideLayoutKind::Custom,
+            shapes,
+            background: None,
+            show_master_shapes: true,
+            color_map: None,
+            raw_ext: None,
+        };
+        let master = MasterSlide {
+            theme_xml: None,
+            tx_styles_xml: None,
+            layouts: vec![layout],
+            color_map: None,
+            raw_ext: None,
+            name: "m".to_string(),
+            shapes: vec![],
+            background: None,
+        };
+        Presentation {
+            styles: Default::default(),
+            slide_size: (720.0, 540.0),
+            slides: vec![],
+            master_slides: vec![master],
+            theme_colors: Default::default(),
+            default_text_style: Default::default(),
+        }
+    }
+
+    fn phs(l: &SlideLayout) -> Vec<(String, Option<u32>)> {
+        let mut v: Vec<(String, Option<u32>)> = l.shapes.iter()
+            .filter_map(|s| s.placeholder.as_ref())
+            .map(|p| (p.ph_type.clone().unwrap_or_default(), p.index))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn v404_master_placeholder_roundtrip() {
+        let prs = build();
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let back = PptxParser::parse(&bytes).expect("parse failed");
+
+        assert!(!back.master_slides.is_empty(), "母版丢失");
+        let bl = back.master_slides[0].layouts.iter()
+            .find(|l| l.name == "v404")
+            .unwrap_or_else(|| panic!("版式丢失, 现有: {:?}",
+                back.master_slides[0].layouts.iter().map(|l| l.name.clone()).collect::<Vec<_>>()));
+
+        assert_eq!(phs(bl), phs(&prs.master_slides[0].layouts[0]), "占位符 type/idx 往返不一致");
+
+        let title = bl.shapes.iter()
+            .find(|s| s.placeholder.as_ref().and_then(|p| p.ph_type.as_deref()) == Some("title"))
+            .expect("标题占位符丢失");
+        match &title.content {
+            ShapeContent::Text(ps) => {
+                let t: String = ps.iter().flat_map(|p| p.runs.iter().map(|r| r.text.as_str())).collect();
+                assert!(t.contains("请输入标题"), "版式占位符文字丢失: {t:?}");
+            }
+            o => panic!("标题内容类型不对: {:?}", o),
+        }
+
+        for s in &bl.shapes {
+            if let Some(p) = &s.placeholder {
+                assert!(p.hint_text.is_none(), "hint_text 不应落盘: {:?}", p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_v405_lststyle {
+    use super::PptxWriter;
+    use crate::ooxml::pptx::PptxParser;
+    use roe_model::common::{ShapeGeometry, ShapeStyle, Transform};
+    use roe_model::impress::{
+        MasterSlide, PlaceholderInfo, Presentation, Shape, ShapeContent, SlideLayout,
+        SlideLayoutKind, TextBodyProps,
+    };
+
+    fn ph(id: u32, ty: &str, idx: u32, lst: Option<&str>) -> Shape {
+        Shape {
+            id,
+            geometry: ShapeGeometry::Rect,
+            position: Transform::from_rect(10.0 + id as f32 * 5.0, 20.0, 200.0, 80.0),
+            style: ShapeStyle { fill: None, stroke: None, ..Default::default() },
+            content: ShapeContent::Text(Vec::new()),
+            text_body: TextBodyProps { lst_style_xml: lst.map(|s| s.to_string()), ..TextBodyProps::default() },
+            placeholder: Some(PlaceholderInfo {
+                ph_type: Some(ty.to_string()),
+                index: Some(idx),
+                hint_style: None,
+                hint_text: None,
+            }),
+            st_cxn: None,
+            end_cxn: None,
+        }
+    }
+
+    fn build(shapes: Vec<Shape>) -> Presentation {
+        let layout = SlideLayout {
+            name: "v405".to_string(),
+            kind: SlideLayoutKind::Custom,
+            shapes,
+            background: None,
+            show_master_shapes: true,
+            color_map: None,
+            raw_ext: None,
+        };
+        let master = MasterSlide {
+            theme_xml: None,
+            tx_styles_xml: None,
+            layouts: vec![layout],
+            color_map: None,
+            raw_ext: None,
+            name: "m".to_string(),
+            shapes: vec![],
+            background: None,
+        };
+        Presentation {
+            styles: Default::default(),
+            slide_size: (720.0, 540.0),
+            slides: vec![],
+            master_slides: vec![master],
+            theme_colors: Default::default(),
+            default_text_style: Default::default(),
+        }
+    }
+
+    fn lst_of(prs: &Presentation, ty: &str) -> Option<String> {
+        prs.master_slides[0].layouts[0].shapes.iter()
+            .find(|s| s.placeholder.as_ref().and_then(|p| p.ph_type.as_deref()) == Some(ty))
+            .unwrap_or_else(|| panic!("layout 里找不到占位符 {ty}"))
+            .text_body.lst_style_xml.clone()
+    }
+
+    #[test]
+    fn v405_lststyle_roundtrip() {
+        let t = r#"<a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="4400" b="1"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:defRPr></a:lvl1pPr><a:lvl2pPr marL="457200"><a:defRPr sz="2000" i="1"/></a:lvl2pPr></a:lstStyle>"#;
+        let b = r#"<a:lstStyle><a:lvl1pPr algn="r"><a:defRPr sz="2400"/></a:lvl1pPr></a:lstStyle>"#;
+        let prs = build(vec![ph(2, "title", 0, Some(t)), ph(3, "body", 1, Some(b)), ph(4, "obj", 15, None)]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let back = PptxParser::parse(&bytes).expect("parse failed");
+        assert_eq!(lst_of(&back, "title").as_deref(), Some(t), "title lstStyle 往返不一致");
+        assert_eq!(lst_of(&back, "body").as_deref(), Some(b), "body lstStyle 往返不一致");
+        assert_eq!(lst_of(&back, "obj"), None, "无 lstStyle 的占位符应为 None");
+    }
+
+    #[test]
+    fn v405_lststyle_embed_rejected() {
+        let bad = r#"<a:lstStyle><a:lvl1pPr><a:buBlip><a:blip r:embed="rId9"/></a:buBlip></a:lvl1pPr></a:lstStyle>"#;
+        let prs = build(vec![ph(2, "body", 1, Some(bad))]);
+        let bytes = PptxWriter::write(&prs).expect("write failed");
+        let back = PptxParser::parse(&bytes).expect("parse failed");
+        assert_eq!(lst_of(&back, "body"), None, "含 r:embed 的 lstStyle 不应被保存");
     }
 }

@@ -68,7 +68,7 @@ fn build_page(pres: &Presentation, master_idx: usize, layout_idx: i32) -> Result
         .get(master_idx)
         .ok_or_else(|| format!("master_idx={master_idx} out of range"))?;
     if layout_idx < 0 {
-        return Ok(Slide {
+        return Ok(Slide { hidden: false,
             layout_idx: None,
             shapes: m.shapes.clone(),
             master_idx: None,
@@ -83,7 +83,7 @@ fn build_page(pres: &Presentation, master_idx: usize, layout_idx: i32) -> Result
         .layouts
         .get(layout_idx as usize)
         .ok_or_else(|| format!("layout_idx={layout_idx} out of range"))?;
-    Ok(Slide {
+    Ok(Slide { hidden: false,
         layout_idx: Some(layout_idx as usize),
         shapes: l.shapes.clone(),
         master_idx: if l.show_master_shapes { Some(master_idx) } else { None },
@@ -257,7 +257,7 @@ macro_rules! v320i_target_shapes {
     }};
 }
 
-fn v320i_run<R>(
+pub(crate) fn v320i_run<R>(
     handle: u64,
     fn_name: &str,
     f: impl FnOnce(&mut Presentation) -> Result<R, String>,
@@ -315,6 +315,52 @@ pub extern "C" fn roe_impress_master_query_shape_rect(handle: u64, master_idx: u
     });
     match j {
         Some(j) => cstr(j, "roe_impress_master_query_shape_rect"),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 母版/版式内形状的占位符文字样式类别:0=title(title/ctrTitle) 1=body(其余占位符) -1=非占位符或失败。
+/// 与 impress_master_style 的分类一致。
+#[no_mangle]
+pub extern "C" fn roe_impress_master_shape_ph_kind(handle: u64, master_idx: u32, layout_idx: i32, shape_id: u32) -> i32 {
+    v320i_run(handle, "roe_impress_master_shape_ph_kind", |p| {
+        let shapes = v320i_target_shapes!(p, master_idx, layout_idx);
+        let shape = shapes
+            .iter()
+            .find(|s| s.id == shape_id)
+            .ok_or_else(|| format!("shape_id={shape_id} not found"))?;
+        Ok(match &shape.placeholder {
+            None => -1,
+            Some(ph) => match ph.ph_type.as_deref() {
+                Some("title") | Some("ctrTitle") => 0,
+                _ => 1,
+            },
+        })
+    }).unwrap_or(-1)
+}
+
+/// 读母版文字样式某类别某级别的当前值(JSON):{"sz","b","i","font","color","algn"},缺失为 null。
+/// cat 0=title 1=body 2=other;lvl 1..=9。tx_styles_xml 为 None 时读默认 txStyles。失败返回 null。
+#[no_mangle]
+pub extern "C" fn roe_impress_master_style_get(handle: u64, master_idx: u32, cat: u32, lvl: u32) -> *mut c_char {
+    use roe_parser::ooxml::tx_styles::{default_tx_styles_xml, read_level, TxCat};
+    let j = v320i_run(handle, "roe_impress_master_style_get", |p| {
+        let cat = match cat { 0 => TxCat::Title, 1 => TxCat::Body, 2 => TxCat::Other, _ => return Err(format!("bad cat {cat}")) };
+        if !(1..=9).contains(&lvl) { return Err(format!("bad lvl {lvl}")); }
+        let m = p.master_slides.get(master_idx as usize).ok_or_else(|| format!("master_idx={master_idx} out of range"))?;
+        let xml = m.tx_styles_xml.clone().unwrap_or_else(default_tx_styles_xml);
+        let ls = read_level(&xml, cat, lvl as u8);
+        let esc = |t: &str| t.replace('\\', "\\\\").replace('"', "\\\"");
+        let os = |v: &Option<String>| v.as_ref().map(|x| format!("\"{}\"", esc(x))).unwrap_or_else(|| "null".to_string());
+        let ob = |v: Option<bool>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".to_string());
+        let sz = ls.sz.map(|x| x.to_string()).unwrap_or_else(|| "null".to_string());
+        Ok(format!(
+            "{{\"sz\":{},\"b\":{},\"i\":{},\"font\":{},\"color\":{},\"algn\":{}}}",
+            sz, ob(ls.b), ob(ls.i), os(&ls.font), os(&ls.color), os(&ls.algn)
+        ))
+    });
+    match j {
+        Some(j) => cstr(j, "roe_impress_master_style_get"),
         None => std::ptr::null_mut(),
     }
 }
@@ -1080,6 +1126,11 @@ fn v320n_ph_kind(k: &str) -> Option<(&'static str, Option<u32>)> {
         "date" => Some(("dt", Some(10))),
         "footer" => Some(("ftr", Some(11))),
         "slide_number" => Some(("sldNum", Some(12))),
+        "content" => Some(("obj", Some(13))),
+        "text" => Some(("body", Some(13))),
+        "picture" => Some(("pic", Some(13))),
+        "chart" => Some(("chart", Some(13))),
+        "table" => Some(("tbl", Some(13))),
         _ => None,
     }
 }
@@ -1104,13 +1155,14 @@ pub extern "C" fn roe_impress_master_insert_placeholder(handle: u64, master_idx:
         Some(x) => x,
         None => { set_last_error(format!("roe_impress_master_insert_placeholder: bad kind {k}")); return -1; }
     };
+    let multi = matches!(k.as_str(), "content" | "text" | "picture" | "chart" | "table");
     let r = v320i_run(handle, "roe_impress_master_insert_placeholder", |p| {
         let mi = master_idx as usize;
         let li = layout_idx as usize;
         let (reference, next_id) = {
             let m = p.master_slides.get(mi).ok_or_else(|| format!("master_idx={master_idx} out of range"))?;
             let l = m.layouts.get(li).ok_or_else(|| format!("layout_idx={layout_idx} out of range"))?;
-            if l.shapes.iter().any(|s| v320n_is_ph(s, ph_type)) {
+            if multi == false && l.shapes.iter().any(|s| v320n_is_ph(s, ph_type)) {
                 return Err("layout already has this placeholder type".to_string());
             }
             let mut reference = m.shapes.iter().find(|s| v320n_is_ph(s, ph_type)).cloned();
@@ -1124,16 +1176,18 @@ pub extern "C" fn roe_impress_master_insert_placeholder(handle: u64, master_idx:
                 }
             }
             let next_id = l.shapes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-            (reference, next_id)
+            (if multi { None } else { reference }, next_id)
         };
         let mut sh = match reference {
             Some(r) => r,
             None => {
-                let (x, y, w, h) = match ph_type {
+                let (x, y, w, h) = match (if multi { k.as_str() } else { ph_type }) {
                     "title" => (59.5f32, 18.0f32, 674.8f32, 74.5f32),
                     "body" => (59.5, 104.5, 674.8, 294.9),
                     "dt" => (59.5, 413.0, 185.0, 24.0),
                     "ftr" => (270.0, 413.0, 254.0, 24.0),
+                    "content" | "picture" | "chart" | "table" => (59.5, 104.5, 330.0, 294.9),
+                    "text" => (404.0, 104.5, 330.0, 294.9),
                     _ => (574.0, 413.0, 160.0, 24.0),
                 };
                 roe_model::impress::Shape {
@@ -1147,6 +1201,7 @@ pub extern "C" fn roe_impress_master_insert_placeholder(handle: u64, master_idx:
                         ph_type: Some(ph_type.to_string()),
                         index: ph_index,
                         hint_style: None,
+                        hint_text: None,
                     }),
                     st_cxn: None,
                     end_cxn: None,
@@ -1154,6 +1209,14 @@ pub extern "C" fn roe_impress_master_insert_placeholder(handle: u64, master_idx:
             }
         };
         sh.id = next_id;
+        if multi {
+            let mx = p.master_slides[mi].layouts[li].shapes.iter()
+                .filter_map(|x| x.placeholder.as_ref().and_then(|ph| ph.index)).max().unwrap_or(0);
+            if let Some(ph) = sh.placeholder.as_mut() {
+                ph.ph_type = Some(ph_type.to_string());
+                ph.index = Some(mx.max(12) + 1);
+            }
+        }
         let lay = p.master_slides[mi].layouts.get_mut(li).ok_or_else(|| "layout vanished".to_string())?;
         lay.shapes.push(sh);
         Ok(next_id)
@@ -1278,5 +1341,42 @@ mod tests_v320o {
         }
         assert!(!roe_impress_master_set_shape_rotation(h, 0, -1, 99999, 10.0));
         assert!(!roe_impress_master_set_shape_rotation(h, 9, -1, 1, 10.0));
+    }
+}
+
+#[cfg(test)]
+mod tests_v402 {
+    use super::*;
+
+    fn ph_idx(h: u64, li: usize, ty: &str) -> Vec<u32> {
+        let mut v = Vec::new();
+        let _ = handle::with_entry(h, |e| {
+            if let RoeDocument::Impress(p) = &e.doc {
+                for s in &p.master_slides[0].layouts[li].shapes {
+                    if let Some(ph) = s.placeholder.as_ref() {
+                        if ph.ph_type.as_deref() == Some(ty) { v.push(ph.index.unwrap_or(0)); }
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        });
+        v
+    }
+
+    #[test]
+    fn multi_kinds_insert_repeatedly_with_distinct_idx() {
+        let h = crate::document::roe_new_document(3);
+        for (k, ty) in [("content", "obj"), ("picture", "pic"), ("chart", "chart"), ("table", "tbl"), ("text", "body")] {
+            let c = std::ffi::CString::new(k).unwrap();
+            let before = ph_idx(h, 1, ty).len();
+            assert!(roe_impress_master_insert_placeholder(h, 0, 1, c.as_ptr()) >= 0, "first {k}");
+            assert!(roe_impress_master_insert_placeholder(h, 0, 1, c.as_ptr()) >= 0, "second {k}");
+            let v = ph_idx(h, 1, ty);
+            assert_eq!(v.len(), before + 2, "{k} count");
+            let mut d = v.clone();
+            d.sort();
+            d.dedup();
+            assert_eq!(d.len(), v.len(), "{k} idx not distinct: {:?}", v);
+        }
     }
 }

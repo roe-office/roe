@@ -377,6 +377,45 @@ pub extern "C" fn roe_calc_set_object_text(handle: u64, sheet_idx: u32, object_i
     r.is_some()
 }
 
+/// 复制 Calc 浮动图形:把 floating_shapes 里 id 对应的图形序列化成 JSON 返回。
+/// 图片/图表不支持(返回 null)。调用方用 roe_free_string 释放。
+#[no_mangle]
+pub extern "C" fn roe_calc_copy_shape(handle: u64, sheet_idx: u32, object_id: u64) -> *mut c_char {
+    let json = with_sheet(handle, sheet_idx, "roe_calc_copy_shape", |sheet| {
+        let s = sheet
+            .floating_shapes
+            .iter()
+            .find(|s| s.id == object_id)
+            .ok_or_else(|| format!("object_id={object_id} 不是图形或不存在"))?;
+        serde_json::to_string(s).map_err(|e| e.to_string())
+    });
+    match json {
+        Some(j) => json_to_cstring(j, "roe_calc_copy_shape"),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 粘贴 Calc 浮动图形:反序列化 json,分配新 id,平移 (dx, dy) pt,追加到图形层顶部。
+/// 不带撤销,调用方自行 begin_edit/commit_edit。成功返回新对象 id,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_calc_paste_shape(handle: u64, sheet_idx: u32, json: *const c_char, dx: f32, dy: f32) -> i64 {
+    let Some(text) = calc_c_str_arg(json) else {
+        set_last_error("roe_calc_paste_shape: json 为空指针或不是 UTF-8");
+        return -1;
+    };
+    let shape: roe_model::calc::FloatingShape = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("roe_calc_paste_shape: 反序列化失败: {e}"));
+            return -1;
+        }
+    };
+    let r = with_sheet_mut(handle, sheet_idx, "roe_calc_paste_shape", |sheet| {
+        Ok(roe_model::object_edit::paste_shape(sheet, shape, dx, dy))
+    });
+    match r { Some(id) => id as i64, None => -1 }
+}
+
 /// 删除任意浮动对象(图表/统计图/图片/图形,共用 id 空间)。成功返回 true;
 /// id 不存在返回 false(详情见 roe_last_error_message)。删除后 id 不复用。
 #[no_mangle]
@@ -425,6 +464,41 @@ pub extern "C" fn roe_calc_set_object_fill(handle: u64, sheet_idx: u32, object_i
         }
     };
     let result = with_sheet_mut(handle, sheet_idx, "roe_calc_set_object_fill", |sheet| {
+        // v398a: grad:#起色,#止色,角度(0=左到右,90=上到下),与 Writer 同格式;只对图形生效
+        if let Some(g) = fill.trim().strip_prefix("grad:") {
+            if object_id == 0 {
+                return Err("id 必须是正整数".to_string());
+            }
+            let parts: Vec<&str> = g.split(',').collect();
+            if parts.len() < 3 {
+                return Err(format!("渐变参数无效: {g}"));
+            }
+            let hex = |t: &str| -> Result<roe_model::common::Color, String> {
+                let h = t.trim().trim_start_matches('#');
+                if h.len() != 6 || !h.is_ascii() {
+                    return Err(format!("颜色无效: {t}"));
+                }
+                let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| format!("颜色无效: {t}"));
+                Ok(roe_model::common::Color { r: p(0)?, g: p(2)?, b: p(4)?, a: 255 })
+            };
+            let c1 = hex(parts[0])?;
+            let c2 = hex(parts[1])?;
+            let ang: f32 = parts[2].trim().parse().unwrap_or(0.0);
+            return match sheet.floating_shapes.iter_mut().find(|s| s.id == object_id) {
+                Some(s) => {
+                    s.fill = Some(roe_model::common::FillStyle::Gradient {
+                        stops: vec![
+                            roe_model::common::GradientStop { pos: 0.0, color: c1 },
+                            roe_model::common::GradientStop { pos: 1.0, color: c2 },
+                        ],
+                        kind: roe_model::common::GradientKind::Linear { angle: ang },
+                        rotate_with_shape: true,
+                    });
+                    Ok(())
+                }
+                None => Err("对象不是图形,无法设置渐变填充".to_string()),
+            };
+        }
         roe_model::object_edit::set_object_fill(sheet, object_id, &fill)
     });
     result.is_some()
@@ -1031,5 +1105,190 @@ mod chart_config_parity_tests {
 
         assert!(set(r#"{"source":null}"#));
         assert!(get()["source"].is_null());
+    }
+}
+
+
+/// v398c: 按填充 JSON 设置图形填充(solid/gradient/pattern/texture/none),格式同 Impress fill_json。
+/// 不接受 picture(无媒体来源),单张图片用 roe_calc_set_object_fill_image。
+#[no_mangle]
+pub extern "C" fn roe_calc_set_object_fill_json(handle: u64, sheet_idx: u32, object_id: u64, json: *const c_char) -> bool {
+    if json.is_null() {
+        set_last_error("roe_calc_set_object_fill_json: json 为空指针".to_string());
+        return false;
+    }
+    let json = match unsafe { CStr::from_ptr(json) }.to_str() {
+        Ok(s) => s.to_string(),
+        Err(e) => {
+            set_last_error(format!("roe_calc_set_object_fill_json: utf8 error: {e}"));
+            return false;
+        }
+    };
+    let result = with_sheet_mut(handle, sheet_idx, "roe_calc_set_object_fill_json", |sheet| {
+        if object_id == 0 {
+            return Err("id 必须是正整数".to_string());
+        }
+        let fill = crate::impress_geometry::parse_fill_json_v377(&json)?;
+        if matches!(fill, Some(roe_model::common::FillStyle::Picture(_))) {
+            return Err("请使用图片填充接口".to_string());
+        }
+        match sheet.floating_shapes.iter_mut().find(|s| s.id == object_id) {
+            Some(s) => { s.fill = fill; Ok(()) }
+            None => Err("对象不是图形,无法设置填充".to_string()),
+        }
+    });
+    result.is_some()
+}
+
+/// v398c: 图形填充设为单张图片(拉伸铺满)。mime 为空时按文件头识别 PNG/JPEG。
+#[no_mangle]
+pub extern "C" fn roe_calc_set_object_fill_image(
+    handle: u64,
+    sheet_idx: u32,
+    object_id: u64,
+    bytes: *const u8,
+    len: usize,
+    mime: *const c_char,
+) -> bool {
+    if bytes.is_null() || len == 0 {
+        set_last_error("roe_calc_set_object_fill_image: 图片数据为空".to_string());
+        return false;
+    }
+    let data: Vec<u8> = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
+    let m = if mime.is_null() { String::new() } else { unsafe { CStr::from_ptr(mime) }.to_str().unwrap_or("").to_string() };
+    let mime_s = if !m.is_empty() {
+        m
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png".to_string()
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg".to_string()
+    } else {
+        set_last_error("roe_calc_set_object_fill_image: 无法识别图片格式".to_string());
+        return false;
+    };
+    let result = with_sheet_mut(handle, sheet_idx, "roe_calc_set_object_fill_image", |sheet| {
+        if object_id == 0 {
+            return Err("id 必须是正整数".to_string());
+        }
+        match sheet.floating_shapes.iter_mut().find(|s| s.id == object_id) {
+            Some(s) => {
+                s.fill = Some(roe_model::common::FillStyle::Picture(roe_model::common::ImageData {
+                    data: data.clone(),
+                    mime: mime_s.clone(),
+                    crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+                }));
+                Ok(())
+            }
+            None => Err("对象不是图形,无法设置填充".to_string()),
+        }
+    });
+    result.is_some()
+}
+
+// ───────── v402: Calc 通用浮动对象复制/粘贴(图形/图片/图表/统计图) ─────────
+/// 复制:按 id 在四类浮动对象里查找,返回 {"t":类型,"v":对象} 信封 JSON。
+pub(crate) fn calc_copy_object_json(sheet: &roe_model::calc::Sheet, id: u64) -> Result<String, String> {
+    let (t, v) = if let Some(o) = sheet.floating_shapes.iter().find(|o| o.id == id) {
+        ("shape", serde_json::to_value(o))
+    } else if let Some(o) = sheet.floating_images.iter().find(|o| o.id == id) {
+        ("image", serde_json::to_value(o))
+    } else if let Some(o) = sheet.floating_charts.iter().find(|o| o.id == id) {
+        ("chart", serde_json::to_value(o))
+    } else if let Some(o) = sheet.floating_stat_charts.iter().find(|o| o.id == id) {
+        ("stat", serde_json::to_value(o))
+    } else {
+        return Err(format!("object_id={id} 不存在"));
+    };
+    let v = v.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "t": t, "v": v }).to_string())
+}
+
+/// 粘贴:按信封类型反序列化,分配新 id,平移 (dx, dy) pt,追加到对应 Vec。返回新 id。
+pub(crate) fn calc_paste_object_json(sheet: &mut roe_model::calc::Sheet, text: &str, dx: f32, dy: f32) -> Result<u64, String> {
+    let env: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("信封解析失败: {e}"))?;
+    let t = env.get("t").and_then(|x| x.as_str()).ok_or_else(|| "缺少类型标签 t".to_string())?.to_string();
+    let v = env.get("v").cloned().ok_or_else(|| "缺少对象 v".to_string())?;
+    match t.as_str() {
+        "shape" => {
+            let mut o: roe_model::calc::FloatingShape = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let id = roe_model::object_edit::alloc_object_id(sheet);
+            o.id = id; o.x_pt += dx; o.y_pt += dy;
+            sheet.floating_shapes.push(o);
+            Ok(id)
+        }
+        "image" => {
+            let mut o: roe_model::calc::FloatingImage = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let id = roe_model::object_edit::alloc_object_id(sheet);
+            o.id = id; o.x_pt += dx; o.y_pt += dy;
+            sheet.floating_images.push(o);
+            Ok(id)
+        }
+        "chart" => {
+            let mut o: roe_model::impress::ChartModel = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let id = roe_model::object_edit::alloc_object_id(sheet);
+            o.id = id; o.x_pt += dx; o.y_pt += dy;
+            sheet.floating_charts.push(o);
+            Ok(id)
+        }
+        "stat" => {
+            let mut o: roe_model::calc::FloatingStatChart = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let id = roe_model::object_edit::alloc_object_id(sheet);
+            o.id = id; o.x_pt += dx; o.y_pt += dy;
+            sheet.floating_stat_charts.push(o);
+            Ok(id)
+        }
+        other => Err(format!("未知对象类型: {other}")),
+    }
+}
+
+/// 复制 Calc 任意浮动对象(图形/图片/图表/统计图)为信封 JSON。调用方用 roe_free_string 释放。
+#[no_mangle]
+pub extern "C" fn roe_calc_copy_object(handle: u64, sheet_idx: u32, object_id: u64) -> *mut c_char {
+    let json = with_sheet(handle, sheet_idx, "roe_calc_copy_object", |sheet| {
+        calc_copy_object_json(sheet, object_id)
+    });
+    match json {
+        Some(j) => json_to_cstring(j, "roe_calc_copy_object"),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// 粘贴 Calc 任意浮动对象。不带撤销,调用方自行 begin_edit/commit_edit。成功返回新 id,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_calc_paste_object(handle: u64, sheet_idx: u32, json: *const c_char, dx: f32, dy: f32) -> i64 {
+    let Some(text) = calc_c_str_arg(json) else {
+        set_last_error("roe_calc_paste_object: json 为空指针或不是 UTF-8");
+        return -1;
+    };
+    let r = with_sheet_mut(handle, sheet_idx, "roe_calc_paste_object", |sheet| {
+        calc_paste_object_json(sheet, &text, dx, dy)
+    });
+    match r { Some(id) => id as i64, None => -1 }
+}
+
+#[cfg(test)]
+mod tests_v402_calc_object {
+    use super::*;
+    use roe_model::calc::{FloatingImage, Sheet};
+
+    #[test]
+    fn v402_calc_image_copy_paste_roundtrip() {
+        let mut sh = Sheet::default();
+        sh.floating_images.push(FloatingImage {
+            id: 0, data_base64: "AAAA".into(), mime: "image/png".into(),
+            width_pt: 100.0, height_pt: 50.0, x_pt: 10.0, y_pt: 20.0, rot: 0.0, hidden: false,
+        });
+        roe_model::object_ids::ensure_object_ids(&mut sh);
+        let id = sh.floating_images[0].id;
+        let j = calc_copy_object_json(&sh, id).unwrap();
+        assert!(j.contains("\"t\":\"image\""));
+        let a = calc_paste_object_json(&mut sh, &j, 12.0, 12.0).unwrap();
+        let b = calc_paste_object_json(&mut sh, &j, 24.0, 24.0).unwrap();
+        assert!(a != id && b != id && a != b);
+        assert_eq!(sh.floating_images.len(), 3);
+        let n = sh.floating_images.iter().find(|i| i.id == a).unwrap();
+        assert_eq!((n.x_pt, n.y_pt, n.data_base64.as_str()), (22.0, 32.0, "AAAA"));
+        assert!(calc_copy_object_json(&sh, 9999).is_err());
+        assert!(calc_paste_object_json(&mut sh, "{\"t\":\"zzz\",\"v\":{}}", 0.0, 0.0).is_err());
     }
 }

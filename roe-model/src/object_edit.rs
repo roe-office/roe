@@ -357,6 +357,17 @@ pub fn get_object_rect(sheet: &Sheet, id: u64) -> Option<(f32, f32, f32, f32)> {
         .map(|s| (s.x_pt, s.y_pt, s.width_pt, s.height_pt))
 }
 
+/// 粘贴浮动图形:分配新 id(与图表/统计图/图片共用 id 空间,不会冲突),
+/// 整体平移 (dx, dy) pt 后追加到图形层顶部。返回新 id。不带撤销,调用方自行事务。
+pub fn paste_shape(sheet: &mut Sheet, mut shape: crate::calc::FloatingShape, dx: f32, dy: f32) -> u64 {
+    let id = alloc_object_id(sheet);
+    shape.id = id;
+    shape.x_pt += dx;
+    shape.y_pt += dy;
+    sheet.floating_shapes.push(shape);
+    id
+}
+
 /// 撤销/重做/丢弃编辑换回旧文档后调用:每个 sheet 的 next_object_id 取
 /// max(被换下来的文档, 当前文档),保证计数器不回滚、id 不被复用。
 /// 按 sheet 下标一一对应;下标超出的部分忽略。
@@ -751,4 +762,48 @@ pub fn set_object_stroke(sheet: &mut Sheet, id: u64, color: &str, width_pt: f32)
         return Ok(());
     }
     shape_only_err(sheet, id, "边框")
+}
+
+#[cfg(test)]
+mod tests_paste_shape {
+    use super::*;
+    use crate::calc::FloatingImage;
+
+    #[test]
+    fn paste_assigns_fresh_id_and_offsets() {
+        let mut sh = Sheet::default();
+        let id = insert_shape(&mut sh, "rect", 10.0, 20.0, 100.0, 50.0, "#ff0000").unwrap();
+        let copy = sh.floating_shapes[0].clone();
+        let n = paste_shape(&mut sh, copy, 12.0, 12.0);
+        assert_ne!(n, id);
+        assert_eq!(sh.floating_shapes.len(), 2);
+        let p = &sh.floating_shapes[1];
+        assert_eq!(p.id, n);
+        assert!((p.x_pt - 22.0).abs() < 1e-3);
+        assert!((p.y_pt - 32.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn paste_id_does_not_collide_with_images() {
+        let mut sh = Sheet::default();
+        insert_shape(&mut sh, "rect", 0.0, 0.0, 10.0, 10.0, "").unwrap();
+        sh.floating_images.push(FloatingImage {
+            id: 7, data_base64: String::new(), mime: "image/png".to_string(),
+            width_pt: 10.0, height_pt: 10.0, x_pt: 0.0, y_pt: 0.0, rot: 0.0, hidden: false,
+        });
+        let copy = sh.floating_shapes[0].clone();
+        let n = paste_shape(&mut sh, copy, 0.0, 0.0);
+        assert!(n > 7, "新 id 必须越过图片 id,实际 {n}");
+    }
+
+    #[test]
+    fn paste_twice_gives_distinct_ids() {
+        let mut sh = Sheet::default();
+        insert_shape(&mut sh, "ellipse", 0.0, 0.0, 10.0, 10.0, "#00ff00").unwrap();
+        let copy = sh.floating_shapes[0].clone();
+        let a = paste_shape(&mut sh, copy.clone(), 12.0, 12.0);
+        let b = paste_shape(&mut sh, copy, 24.0, 24.0);
+        assert_ne!(a, b);
+        assert_eq!(sh.floating_shapes.len(), 3);
+    }
 }

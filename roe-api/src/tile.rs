@@ -28,6 +28,12 @@ use roe_core::tile::CalcTileRenderer;
 use roe_core::tile_geometry::CalcRenderConfig;
 use roe_core::row_height_measure::layout_measure_viewport;
 use roe_parser::RoeDocument;
+
+type CalcFonts = (parley::FontContext, parley::LayoutContext, swash::scale::ScaleContext);
+thread_local! {
+    /// 前台滚动每帧复用的字体资源,避免每帧重建 parley FontContext(约50ms)。
+    static CALC_FONT_SLOT: std::cell::RefCell<Option<CalcFonts>> = std::cell::RefCell::new(None);
+}
 use roe_writer::layout::arena_to_layout_pages;
 use roe_writer::layout::ParagraphLayoutEngine;
 use roe_writer::FontRegistry;
@@ -310,13 +316,23 @@ pub extern "C" fn roe_render_sheet_viewport(
                 // 生命周期绑定这一次渲染调用，内部 AST 解析缓存在
                 // renderer 析构时一并释放。
                 let evaluator = Box::new(roe_calc::CachedEvaluator::new(workbook));
-                let mut renderer = CalcTileRenderer::new(workbook)
-                    .with_formula_evaluator(evaluator);
+                let reuse = std::env::var_os("ROE_NO_FONT_REUSE").is_none();
+                let cached = if reuse { CALC_FONT_SLOT.with(|c| c.borrow_mut().take()) } else { None };
+                let base = match cached {
+                    Some((f, l, sc)) => CalcTileRenderer::new_with_fonts(workbook, f, l, sc),
+                    None => CalcTileRenderer::new(workbook),
+                };
+                let mut renderer = base.with_formula_evaluator(evaluator);
                 renderer.sheet_idx = sheet_idx as usize;
-                if renderer.render_viewport_into(
+                let rendered = renderer.render_viewport_into(
                     scroll_x_pt, scroll_y_pt, vw, vh, zoom_pct,
                     header_col_w_pt, header_row_h_pt, buf_slice,
-                ) {
+                );
+                if reuse {
+                    let fonts = renderer.take_fonts();
+                    CALC_FONT_SLOT.with(|c| *c.borrow_mut() = Some(fonts));
+                }
+                if rendered {
                     RoeErrorCode::Ok as i32
                 } else {
                     set_last_error(format!(
@@ -407,7 +423,7 @@ mod tests {
     }
 
     fn make_impress_doc() -> RoeDocument {
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![Shape {
                 id: 1,
                 geometry: ShapeGeometry::Rect,

@@ -1152,6 +1152,58 @@ pub extern "C" fn roe_writer_set_shape_style(handle_val: u64, body_index: u32, f
     })
 }
 
+/// v400: Writer 形状填充按 JSON 设置(solid/gradient/pattern/texture/none,格式同 Impress fill_json)。
+/// 不接受 picture,单张图片用 roe_writer_set_shape_fill_image。带撤销。
+#[no_mangle]
+pub extern "C" fn roe_writer_set_shape_fill_json(handle_val: u64, body_index: u32, json: *const c_char) -> i32 {
+    let json = unsafe { cm_cstr(json) }.to_string();
+    cm_run_with_undo(handle_val, "roe_writer_set_shape_fill_json", move |doc| {
+        use roe_model::common::FillStyle;
+        let fill = crate::impress_geometry::parse_fill_json_v377(json.trim())?;
+        if matches!(fill, Some(FillStyle::Picture(_))) {
+            return Err("请使用图片填充接口".to_string());
+        }
+        match doc.body.get_mut(body_index as usize) {
+            Some(BodyElement::Shape(sh)) => {
+                sh.style.fill = Some(fill.unwrap_or(FillStyle::None));
+                Ok(body_index as usize)
+            }
+            _ => Err(format!("body[{body_index}] 不是形状")),
+        }
+    })
+}
+
+/// v400: Writer 形状填充设为单张图片(拉伸铺满)。mime 为空时按文件头识别 PNG/JPEG。带撤销。
+#[no_mangle]
+pub extern "C" fn roe_writer_set_shape_fill_image(handle_val: u64, body_index: u32, bytes: *const u8, len: usize, mime: *const c_char) -> i32 {
+    if bytes.is_null() || len == 0 { return -1; }
+    let data: Vec<u8> = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
+    let m = if mime.is_null() { String::new() } else { unsafe { cm_cstr(mime) }.to_string() };
+    cm_run_with_undo(handle_val, "roe_writer_set_shape_fill_image", move |doc| {
+        use roe_model::common::{FillStyle, ImageData};
+        let mime_s = if !m.is_empty() {
+            m.clone()
+        } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "image/png".to_string()
+        } else if data.starts_with(&[0xFF, 0xD8]) {
+            "image/jpeg".to_string()
+        } else {
+            return Err("无法识别图片格式".to_string());
+        };
+        match doc.body.get_mut(body_index as usize) {
+            Some(BodyElement::Shape(sh)) => {
+                sh.style.fill = Some(FillStyle::Picture(ImageData {
+                    data: data.clone(),
+                    mime: mime_s,
+                    crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+                }));
+                Ok(body_index as usize)
+            }
+            _ => Err(format!("body[{body_index}] 不是形状")),
+        }
+    })
+}
+
 /// 对象类型：1=内联图片 2=形状 0=其他/无效
 #[no_mangle]
 pub extern "C" fn roe_writer_object_kind(handle_val: u64, body_index: u32) -> i32 {
@@ -1429,4 +1481,135 @@ pub extern "C" fn roe_writer_set_stat_chart_data(handle_val: u64, body_index: u3
         }
     });
     if code == 0 { dropped.get() as i32 } else { -1 }
+}
+
+
+// ───────── v395: Writer 形状复制/粘贴 ─────────
+/// 复制 Writer 形状:把 body[body_index] 的 BodyElement::Shape 序列化成 JSON。
+/// 非形状/越界返回 null;调用方用 roe_free_string 释放。
+#[no_mangle]
+pub extern "C" fn roe_writer_copy_shape(handle_val: u64, body_index: u32) -> *mut c_char {
+    let r = handle::with_entry(handle_val, |entry| -> Result<String, String> {
+        let RoeDocument::Writer(doc) = &entry.doc else { return Err("非 Writer 文档".to_string()); };
+        match doc.body.get(body_index as usize) {
+            Some(BodyElement::Shape(sh)) => serde_json::to_string(sh).map_err(|e| e.to_string()),
+            _ => Err(format!("body[{body_index}] 不是形状")),
+        }
+    });
+    match r {
+        Some(Ok(j)) => match CString::new(j) { Ok(c) => c.into_raw(), Err(_) => std::ptr::null_mut() },
+        Some(Err(m)) => { set_last_error(format!("roe_writer_copy_shape: {m}")); std::ptr::null_mut() }
+        None => { set_last_error("roe_writer_copy_shape: 无效句柄".to_string()); std::ptr::null_mut() }
+    }
+}
+
+/// 粘贴 Writer 形状:反序列化 json,x_pt/y_pt 平移 (dx, dy),插入到 body[at_body_index](越界则追加到末尾)。
+/// 带撤销。成功返回插入后的 body 下标(>=0),失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_writer_paste_shape(handle_val: u64, json: *const c_char, at_body_index: u32, dx: f32, dy: f32) -> i32 {
+    let text = unsafe { cm_cstr(json) };
+    if text.is_empty() {
+        set_last_error("roe_writer_paste_shape: json 为空");
+        return -1;
+    }
+    let mut shape: roe_model::writer::Shape = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("roe_writer_paste_shape: 反序列化失败: {e}"));
+            return -1;
+        }
+    };
+    shape.x_pt += dx;
+    shape.y_pt += dy;
+    let at_cell = std::cell::Cell::new(0usize);
+    let code = cm_run_with_undo(handle_val, "roe_writer_paste_shape", |doc| {
+        let at = (at_body_index as usize).min(doc.body.len());
+        doc.body.insert(at, BodyElement::Shape(shape));
+        at_cell.set(at);
+        Ok(at)
+    });
+    if code == 0 { at_cell.get() as i32 } else { -1 }
+}
+
+// ───────── v402: Writer 通用对象复制/粘贴(整个 BodyElement) ─────────
+/// 浮动类(Shape/Frame)平移 x/y;行内类(Image/图表)不平移。
+pub(crate) fn writer_shift_element(el: &mut BodyElement, dx: f32, dy: f32) {
+    match el {
+        BodyElement::Shape(sh) => { sh.x_pt += dx; sh.y_pt += dy; }
+        BodyElement::Frame(fr) => { fr.x_pt += dx; fr.y_pt += dy; }
+        _ => {}
+    }
+}
+
+/// 复制 body[body_index] 为 JSON。仅支持 Image/Frame/Shape/InlineChart/InlineStatChart。
+#[no_mangle]
+pub extern "C" fn roe_writer_copy_element(handle_val: u64, body_index: u32) -> *mut c_char {
+    let r = handle::with_entry(handle_val, |entry| -> Result<String, String> {
+        let RoeDocument::Writer(doc) = &entry.doc else { return Err("非 Writer 文档".to_string()); };
+        match doc.body.get(body_index as usize) {
+            Some(el @ (BodyElement::Image(_) | BodyElement::Frame(_) | BodyElement::Shape(_)
+                | BodyElement::InlineChart { .. } | BodyElement::InlineStatChart { .. })) =>
+                serde_json::to_string(el).map_err(|e| e.to_string()),
+            _ => Err(format!("body[{body_index}] 不是可复制的对象")),
+        }
+    });
+    match r {
+        Some(Ok(j)) => match CString::new(j) { Ok(c) => c.into_raw(), Err(_) => std::ptr::null_mut() },
+        Some(Err(m)) => { set_last_error(format!("roe_writer_copy_element: {m}")); std::ptr::null_mut() }
+        None => { set_last_error("roe_writer_copy_element: 无效句柄".to_string()); std::ptr::null_mut() }
+    }
+}
+
+/// 粘贴 Writer 对象:插入到 body[at_body_index](越界则追加)。带撤销。成功返回插入下标,失败 -1。
+#[no_mangle]
+pub extern "C" fn roe_writer_paste_element(handle_val: u64, json: *const c_char, at_body_index: u32, dx: f32, dy: f32) -> i32 {
+    let text = unsafe { cm_cstr(json) };
+    if text.is_empty() {
+        set_last_error("roe_writer_paste_element: json 为空");
+        return -1;
+    }
+    let mut el: BodyElement = match serde_json::from_str(&text) {
+        Ok(e) => e,
+        Err(e) => {
+            set_last_error(format!("roe_writer_paste_element: 反序列化失败: {e}"));
+            return -1;
+        }
+    };
+    match &el {
+        BodyElement::Image(_) | BodyElement::Frame(_) | BodyElement::Shape(_)
+        | BodyElement::InlineChart { .. } | BodyElement::InlineStatChart { .. } => {}
+        _ => {
+            set_last_error("roe_writer_paste_element: 不支持的元素类型");
+            return -1;
+        }
+    }
+    writer_shift_element(&mut el, dx, dy);
+    let at_cell = std::cell::Cell::new(0usize);
+    let el_cell = std::cell::RefCell::new(Some(el));
+    let code = cm_run_with_undo(handle_val, "roe_writer_paste_element", |doc| {
+        let at = (at_body_index as usize).min(doc.body.len());
+        let Some(e) = el_cell.borrow_mut().take() else { return Err("内部错误: 元素已被取走".to_string()); };
+        doc.body.insert(at, e);
+        at_cell.set(at);
+        Ok(at)
+    });
+    if code == 0 { at_cell.get() as i32 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests_v402_writer_element {
+    use super::*;
+    use roe_model::writer::{FloatFrame, InlineImage};
+
+    #[test]
+    fn v402_writer_shift_and_serde() {
+        let mut fr = BodyElement::Frame(FloatFrame { x_pt: 5.0, y_pt: 6.0, ..Default::default() });
+        writer_shift_element(&mut fr, 12.0, 12.0);
+        match &fr { BodyElement::Frame(f) => assert_eq!((f.x_pt, f.y_pt), (17.0, 18.0)), _ => panic!() }
+        let mut im = BodyElement::Image(InlineImage { width_pt: 30.0, ..Default::default() });
+        writer_shift_element(&mut im, 12.0, 12.0);
+        let j = serde_json::to_string(&im).unwrap();
+        let back: BodyElement = serde_json::from_str(&j).unwrap();
+        match back { BodyElement::Image(i) => assert_eq!(i.width_pt, 30.0), _ => panic!() }
+    }
 }

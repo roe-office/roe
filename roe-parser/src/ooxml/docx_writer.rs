@@ -1059,7 +1059,20 @@ fn write_document_xml_with_media(
             }
             BodyElement::Shape(shape) => {
                 // Shape 写出（2026-09-16会话新增，摸底见 ROE_Progress_v170.md）。
-                body_xml.push_str(&write_shape_xml(shape));
+                let fill_rid_v401: Option<String> = match &shape.style.fill {
+                    Some(roe_model::common::FillStyle::Picture(img))
+                    | Some(roe_model::common::FillStyle::PictureTiled { image: img, .. }) => {
+                        let ext = mime_to_ext(&img.mime);
+                        let filename = format!("image{}.{}", *media_counter, ext);
+                        let rid = format!("rIdF{}", *media_counter);
+                        *media_counter += 1;
+                        images.push((format!("word/media/{filename}"), img.data.clone()));
+                        image_rels.push((rid.clone(), filename));
+                        Some(rid)
+                    }
+                    _ => None,
+                };
+                body_xml.push_str(&write_shape_xml_v401(shape, fill_rid_v401.as_deref()));
             }
             BodyElement::InlineChart { model, width_pt, height_pt } => {
                 let xml = crate::ooxml::chart_writer::chart_to_xml(model);
@@ -1272,6 +1285,11 @@ fn write_frame_wrap_xml(wrap_type: Option<&str>) -> String {
 /// None，就判定为 anchor 场景走 wp:anchor；全部为 None 才判定 inline
 /// 场景走 wp:inline。
 fn write_shape_xml(shape: &roe_model::writer::Shape) -> String {
+    write_shape_xml_v401(shape, None)
+}
+
+/// v401: fill_rid 为形状图片/纹理填充已登记的 media rId(无则 None)。
+fn write_shape_xml_v401(shape: &roe_model::writer::Shape, fill_rid: Option<&str>) -> String {
     use roe_model::common::{FillStyle, ShapeGeometry};
 
     let cx = (shape.width_pt as f64 * 12700.0).round() as i64;
@@ -1312,6 +1330,34 @@ fn write_shape_xml(shape: &roe_model::writer::Shape) -> String {
                 r#"<a:gradFill rotWithShape="1"><a:gsLst>{}</a:gsLst><a:lin ang="{}" scaled="0"/></a:gradFill>"#,
                 gs,
                 ((*angle as f64).rem_euclid(360.0) * 60000.0).round() as i64
+            )
+        }
+        Some(FillStyle::Pattern { preset, fg, bg }) => {
+            let prst: String = preset.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+            format!(
+                r#"<a:pattFill prst="{}"><a:fgClr><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:fgClr><a:bgClr><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:bgClr></a:pattFill>"#,
+                prst, fg.r, fg.g, fg.b, bg.r, bg.g, bg.b
+            )
+        }
+        Some(FillStyle::Picture(_)) if fill_rid.is_some() => {
+            format!(
+                r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="{}"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#,
+                fill_rid.unwrap()
+            )
+        }
+        Some(FillStyle::PictureTiled { tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, tile_align, .. }) if fill_rid.is_some() => {
+            let algn = match tile_align.as_str() {
+                "tl" | "t" | "tr" | "l" | "ctr" | "r" | "bl" | "b" | "br" => tile_align.as_str(),
+                _ => "tl",
+            };
+            format!(
+                r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="{}"/><a:srcRect/><a:tile tx="{}" ty="{}" sx="{}" sy="{}" flip="none" algn="{}"/></a:blipFill>"#,
+                fill_rid.unwrap(),
+                (*tile_offset_x as f64 * 12700.0).round() as i64,
+                (*tile_offset_y as f64 * 12700.0).round() as i64,
+                (*tile_scale_x as f64 * 100000.0).round() as i64,
+                (*tile_scale_y as f64 * 100000.0).round() as i64,
+                algn
             )
         }
         Some(FillStyle::Solid(color)) => {
@@ -4019,6 +4065,88 @@ mod tests {
                 assert_eq!(data.preset_name, "heart");
             }
             other => panic!("expected PresetPath, got {:?}", other),
+        }
+    }
+
+    fn v401_shape_with_fill(fill: Option<roe_model::common::FillStyle>) -> roe_model::writer::Shape {
+        use roe_model::common::{ShapeGeometry, ShapeStyle};
+        roe_model::writer::Shape {
+            geometry: ShapeGeometry::Rect,
+            style: ShapeStyle { fill, stroke: None, shadow: None, head_arrow: None, tail_arrow: None },
+            text_content: vec![],
+            width_pt: 60.0, height_pt: 40.0, x_pt: 0.0, y_pt: 0.0,
+            anchor_type_h: None, anchor_type_v: None, align_h: None, align_v: None, wrap_type: None,
+            dist_t_pt: 0.0, dist_b_pt: 0.0, dist_l_pt: 0.0, dist_r_pt: 0.0,
+            flip_v: None, rotation: None,
+        }
+    }
+
+    fn v401_roundtrip_fill(fill: roe_model::common::FillStyle) -> Option<roe_model::common::FillStyle> {
+        let doc = make_doc(vec![BodyElement::Shape(v401_shape_with_fill(Some(fill)))]);
+        let bytes = DocxWriter::write(&doc).expect("write failed");
+        let reparsed = DocxParser::parse(&bytes).expect("reparse failed");
+        let shapes: Vec<_> = reparsed.body.iter().filter_map(|b| {
+            if let BodyElement::Shape(s) = b { Some(s) } else { None }
+        }).collect();
+        assert_eq!(shapes.len(), 1, "expected one Shape, body={:?}", reparsed.body);
+        // 形状填充不能被误当成独立图片
+        assert!(!reparsed.body.iter().any(|b| matches!(b, BodyElement::Image(_))), "fill blip leaked as Image");
+        shapes[0].style.fill.clone()
+    }
+
+    #[test]
+    fn v401_docx_pattern_roundtrip() {
+        use roe_model::common::{Color, FillStyle};
+        let got = v401_roundtrip_fill(FillStyle::Pattern {
+            preset: "dkDnDiag".to_string(),
+            fg: Color { r: 255, g: 0, b: 0, a: 255 },
+            bg: Color { r: 0, g: 0, b: 255, a: 255 },
+        });
+        match got {
+            Some(FillStyle::Pattern { preset, fg, bg }) => {
+                assert_eq!(preset, "dkDnDiag");
+                assert_eq!((fg.r, fg.g, fg.b), (255, 0, 0));
+                assert_eq!((bg.r, bg.g, bg.b), (0, 0, 255));
+            }
+            other => panic!("expected Pattern, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn v401_docx_picture_roundtrip() {
+        use roe_model::common::{FillStyle, ImageData};
+        let data: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5];
+        let got = v401_roundtrip_fill(FillStyle::Picture(ImageData {
+            data: data.clone(), mime: "image/png".to_string(),
+            crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+        }));
+        match got {
+            Some(FillStyle::Picture(img)) => assert_eq!(img.data, data),
+            other => panic!("expected Picture, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn v401_docx_picture_tiled_roundtrip() {
+        use roe_model::common::{FillStyle, ImageData};
+        let data: Vec<u8> = vec![0x89, b'P', b'N', b'G', 9, 8, 7];
+        let got = v401_roundtrip_fill(FillStyle::PictureTiled {
+            image: ImageData {
+                data: data.clone(), mime: "image/png".to_string(),
+                crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+            },
+            tile_offset_x: 2.0, tile_offset_y: 3.0,
+            tile_scale_x: 0.5, tile_scale_y: 0.75,
+            tile_align: "tl".to_string(),
+        });
+        match got {
+            Some(FillStyle::PictureTiled { image, tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, tile_align }) => {
+                assert_eq!(image.data, data);
+                assert!((tile_offset_x - 2.0).abs() < 0.01 && (tile_offset_y - 3.0).abs() < 0.01);
+                assert!((tile_scale_x - 0.5).abs() < 0.001 && (tile_scale_y - 0.75).abs() < 0.001);
+                assert_eq!(tile_align, "tl");
+            }
+            other => panic!("expected PictureTiled, got {:?}", other),
         }
     }
 

@@ -27,3 +27,7 @@ tiny-skia  = { workspace = true }
 parley      = { workspace = true }
 swash       = { workspace = true }
 pinyin = "0.11.0"
+
+# ROE-MOD(v367): 仅供 examples/probe_v367_svg.rs 测 usvg 解析耗时,可随探针一起删除
+[dev-dependencies]
+resvg = { version = "0.47.0", default-features = false, features = ["text", "system-fonts"] }

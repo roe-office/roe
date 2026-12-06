@@ -76,7 +76,7 @@ fn main() {
         println!("  child #{} id={} name_geom={:?} mapped_pos=({:.1},{:.1},{:.1},{:.1}) fill={:?} stroke={:?}",
             idx, child.id, isolated.geometry, mapped_x, mapped_y, mapped_w, mapped_h, isolated.style.fill, isolated.style.stroke);
 
-        let isolated_slide = Slide { layout_idx: None,
+        let isolated_slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![isolated],
             master_idx: None,  // 不画母版/layout背景，只看这一个形状
             animation_tree: Default::default(),

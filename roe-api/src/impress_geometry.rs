@@ -467,6 +467,7 @@ mod tests {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -478,7 +479,7 @@ mod tests {
         let shape_id = 1u32;
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![make_shape(shape_id, 10.0, 10.0, 100.0, 80.0)],
                 master_idx: None,
                 animation_tree: AnimationNode::default(),
@@ -727,6 +728,7 @@ mod tests_zorder {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -739,7 +741,7 @@ mod tests_zorder {
     fn make_handle_with_shapes() -> u64 {
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![make_shape(1), make_shape(2), make_shape(3), make_shape(4)],
                 master_idx: None,
                 animation_tree: AnimationNode::default(),
@@ -933,6 +935,7 @@ mod tests_transform {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -944,7 +947,7 @@ mod tests_transform {
         let shape_id = 1u32;
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![make_shape(shape_id)],
                 master_idx: None,
                 animation_tree: AnimationNode::default(),
@@ -1204,6 +1207,7 @@ mod tests_hit_test {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -1215,7 +1219,7 @@ mod tests_hit_test {
         let shape_id = shape.id;
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![shape],
                 master_idx: None,
                 animation_tree: AnimationNode::default(),
@@ -1437,6 +1441,7 @@ mod tests_hit_test {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -1468,6 +1473,7 @@ mod tests_hit_test {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -1493,6 +1499,7 @@ mod tests_hit_test {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -1503,7 +1510,7 @@ mod tests_hit_test {
     fn make_handle_with_shapes(shapes: Vec<Shape>) -> u64 {
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes,
                 master_idx: None,
                 animation_tree: AnimationNode::default(),
@@ -1774,6 +1781,7 @@ pub extern "C" fn roe_impress_insert_shape(
                 ins_t: None,
                 ins_b: None,
                 vert: roe_model::impress::TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -1923,7 +1931,7 @@ mod tests_copy_paste {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: Default::default(),
@@ -2022,6 +2030,7 @@ mod tests_copy_paste {
                     ph_type: Some("body".to_string()),
                     index: Some(1),
                     hint_style: None,
+                    hint_text: None,
                 });
             }
         }).unwrap();
@@ -2066,7 +2075,7 @@ mod tests_insert_shape {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: Default::default(),
@@ -2340,7 +2349,7 @@ mod tests_insert_image {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: Default::default(),
@@ -2759,6 +2768,42 @@ pub extern "C" fn roe_impress_set_slide_background_image(
     }
 }
 
+/// v397: 形状填充设为单张图片(拉伸铺满)。mime 为空时按文件头识别 PNG/JPEG。
+#[no_mangle]
+pub extern "C" fn roe_impress_set_shape_fill_image(
+    handle: u64,
+    slide_idx: u32,
+    shape_id: u32,
+    bytes: *const u8,
+    len: usize,
+    mime: *const c_char,
+) -> bool {
+    if bytes.is_null() || len == 0 {
+        set_last_error("roe_impress_set_shape_fill_image: 图片数据为空".to_string());
+        return false;
+    }
+    let data: Vec<u8> = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
+    let m = cstr_or_empty_v318o(mime);
+    let mime_s = if !m.is_empty() {
+        m
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png".to_string()
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg".to_string()
+    } else {
+        set_last_error("roe_impress_set_shape_fill_image: 无法识别图片格式".to_string());
+        return false;
+    };
+    with_shape_mut(handle, slide_idx, shape_id, "roe_impress_set_shape_fill_image", |shape| {
+        shape.style.fill = Some(roe_model::common::FillStyle::Picture(roe_model::common::ImageData {
+            data: data.clone().into(),
+            mime: mime_s.clone(),
+            crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+        }));
+        Ok(())
+    }).is_some()
+}
+
 /// v377: 填充 JSON(格式同 rhai set_slide_background)解析为 FillStyle;type=none 返回 Ok(None)。
 /// picture/picture_tiled 需要媒体来源,前台没有,会返回错误;纯色/渐变/图案/纹理可用。
 pub(crate) fn parse_fill_json_v377(json: &str) -> Result<Option<roe_model::common::FillStyle>, String> {
@@ -2790,14 +2835,14 @@ pub extern "C" fn roe_impress_set_slide_background_json(handle: u64, slide_idx: 
 }
 
 /// v377: 按填充 JSON 设置形状填充。仅放行 solid/gradient/pattern/none;
-/// 图片与纹理(PictureTiled)形状渲染未支持,明确报错。
+/// v397: 放行纹理(PictureTiled);单张图片(Picture)形状填充仍未接入,明确报错。
 #[no_mangle]
 pub extern "C" fn roe_impress_set_shape_fill_json(handle: u64, slide_idx: u32, shape_id: u32, json: *const c_char) -> bool {
     let json = cstr_or_empty_v318o(json);
     with_shape_mut(handle, slide_idx, shape_id, "roe_impress_set_shape_fill_json", |shape| {
         let fill = parse_fill_json_v377(&json)?;
-        if matches!(fill, Some(roe_model::common::FillStyle::Picture(_)) | Some(roe_model::common::FillStyle::PictureTiled { .. })) {
-            return Err("形状填充暂不支持图片/纹理".to_string());
+        if matches!(fill, Some(roe_model::common::FillStyle::Picture(_))) {
+            return Err("形状填充暂不支持单张图片".to_string());
         }
         // v377d: type:none 在形状上必须是显式无填充 Some(None),
         // 写成 None 会被渲染层当作"未设置"而套用主题 accent1 浅蓝兜底。
@@ -3456,7 +3501,7 @@ mod no_fill_tests_v377d {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: Default::default(),
@@ -3528,7 +3573,7 @@ mod handle_tests_v380 {
     fn make_handle_empty() -> u64 {
         let pres = Presentation {
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes: vec![],
                 master_idx: None,
                 animation_tree: AnimationNode::default(),

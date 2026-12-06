@@ -324,7 +324,7 @@ fn build_slide(page: &XNode, master_name_to_idx: &HashMap<String, usize>, style_
         None => (AnimationNode::default(), None),
     };
 
-    Slide { layout_idx: None,
+    Slide { hidden: false, layout_idx: None,
         shapes,
         master_idx,
         animation_tree,

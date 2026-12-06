@@ -443,7 +443,7 @@ mod tests {
 </office:document>"#;
 
     fn impress_doc(n: usize) -> RoeDocument {
-        let slide = Slide {
+        let slide = Slide { hidden: false,
             layout_idx: None,
             shapes: vec![Shape {
                 id: 1,

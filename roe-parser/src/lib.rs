@@ -76,7 +76,7 @@ impl RoeDocument {
     /// 此处同步使用修正后的正确值。
     /// 预置一张空白 slide（否则前端看到零幻灯片的非法演示文稿）。
     pub fn new_impress() -> RoeDocument {
-        let blank_slide = roe_model::impress::Slide { layout_idx: Some(1),
+        let blank_slide = roe_model::impress::Slide { hidden: false, layout_idx: Some(1),
             shapes: crate::default_template::slide_shapes_from_layout(&crate::default_template::default_master().layouts[1]),
             master_idx: Some(0),
             animation_tree: roe_model::impress::AnimationNode::default(),
@@ -231,7 +231,7 @@ mod kai_open_tests {
     fn make_pres_with_two_slides() -> roe_model::impress::Presentation {
         use roe_model::impress::{AnimationNode, Presentation, Slide};
 
-        let slide = Slide { layout_idx: None,
+        let slide = Slide { hidden: false, layout_idx: None,
             shapes: vec![],
             master_idx: None,
             animation_tree: AnimationNode::default(),

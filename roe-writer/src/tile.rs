@@ -2210,8 +2210,18 @@ impl WriterTileRenderer {
                         roe_model::common::PathCommand::QuadTo { x1, y1, x, y } => {
                             pb.quad_to(sx + x1 * scale, sy + y1 * scale, sx + x * scale, sy + y * scale);
                         }
-                        roe_model::common::PathCommand::ArcTo { .. } => {
-                            // 第一版未实现 ArcTo 转换，跳过（少数形状会因此路径不完整）
+                        roe_model::common::PathCommand::ArcTo { cx, cy, rx, ry, start_deg, sweep_deg } => {
+                            let (p0, segs) = roe_model::arc::arc_to_cubics(*cx, *cy, *rx, *ry, *start_deg, *sweep_deg);
+                            if pb.is_empty() {
+                                pb.move_to(sx + p0[0] * scale, sy + p0[1] * scale);
+                            }
+                            for s in &segs {
+                                pb.cubic_to(
+                                    sx + s[0] * scale, sy + s[1] * scale,
+                                    sx + s[2] * scale, sy + s[3] * scale,
+                                    sx + s[4] * scale, sy + s[5] * scale,
+                                );
+                            }
                         }
                         roe_model::common::PathCommand::Close => {
                             pb.close();
@@ -2318,6 +2328,54 @@ impl WriterTileRenderer {
             };
             if let Some(paint) = paint {
                 pixmap.fill_path(&built_path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+            }
+            // v400: 图案/纹理/单图填充(Paint 借用 pixmap,不能放进上面的 match)
+            let rot_fill = match shape.rotation {
+                Some(deg) if deg.abs() > 0.01 => Some(Transform::from_rotate_at(deg, sx + w / 2.0, sy + h / 2.0)),
+                _ => None,
+            };
+            match fill {
+                roe_model::common::FillStyle::Pattern { preset, fg, bg } => {
+                    let tile = roe_model::pattern::tile_premul_rgba(preset, (fg.r, fg.g, fg.b, fg.a), (bg.r, bg.g, bg.b, bg.a));
+                    if let Some(mut pm) = tiny_skia::Pixmap::new(8, 8) {
+                        if tile.len() == pm.data().len() {
+                            pm.data_mut().copy_from_slice(&tile);
+                            let k = (roe_model::pattern::CELL_PT * scale).max(0.01);
+                            let mut t = Transform::from_scale(k, k).post_translate(sx, sy);
+                            if let Some(rt) = rot_fill { t = t.post_concat(rt); }
+                            let mut p = Paint::default();
+                            p.shader = tiny_skia::Pattern::new(pm.as_ref(), tiny_skia::SpreadMode::Repeat, tiny_skia::FilterQuality::Nearest, 1.0, t);
+                            pixmap.fill_path(&built_path, &p, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                }
+                roe_model::common::FillStyle::PictureTiled { image, tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, .. } => {
+                    if let Some(pm) = writer_cached_pixmap_v400(&image.data) {
+                        let kx = 0.75 * *tile_scale_x * scale;
+                        let ky = 0.75 * *tile_scale_y * scale;
+                        if kx > 0.0 && ky > 0.0 {
+                            let mut t = Transform::from_scale(kx, ky)
+                                .post_translate(sx + *tile_offset_x * scale, sy + *tile_offset_y * scale);
+                            if let Some(rt) = rot_fill { t = t.post_concat(rt); }
+                            let mut p = Paint::default();
+                            p.shader = tiny_skia::Pattern::new(tiny_skia::Pixmap::as_ref(&*pm), tiny_skia::SpreadMode::Repeat, tiny_skia::FilterQuality::Bilinear, 1.0, t);
+                            pixmap.fill_path(&built_path, &p, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                }
+                roe_model::common::FillStyle::Picture(image) => {
+                    if let Some(pm) = writer_cached_pixmap_v400(&image.data) {
+                        let (iw, ih) = (pm.width() as f32, pm.height() as f32);
+                        if iw > 0.0 && ih > 0.0 && w > 0.0 && h > 0.0 {
+                            let mut t = Transform::from_scale(w / iw, h / ih).post_translate(sx, sy);
+                            if let Some(rt) = rot_fill { t = t.post_concat(rt); }
+                            let mut p = Paint::default();
+                            p.shader = tiny_skia::Pattern::new(tiny_skia::Pixmap::as_ref(&*pm), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Bilinear, 1.0, t);
+                            pixmap.fill_path(&built_path, &p, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         // WROOT-STROKE-01: 描边绘制，紧跟填充之后画在同一路径上（先填充
@@ -2439,7 +2497,9 @@ impl WriterTileRenderer {
             let img_h = (*height_pt * scale) as u32;
             let dst_x = ((img_x_pt - vp_x) * scale) as i32;
             let dst_y = ((img_y_pt - vp_y) * scale) as i32;
-            match roe_core::stat_chart_render::render_stat_chart_to_rgba(model, img_w, img_h, scale) {
+            // ROE-MOD(v369): Writer 统计图接入位图缓存(与 Calc 同一缓存),滚动不再重画
+            let ckey = roe_core::chart_render::chart_cache_key(3, frame.para_index as u64, &format!("{:?}", model), img_w, img_h, scale);
+            match roe_core::chart_render::chart_cache_get_or_render(ckey, || roe_core::stat_chart_render::render_stat_chart_to_rgba(model, img_w, img_h, scale)) {
                 Some(src) => Self::blit_rgba_buffer(&src, img_w, img_h, dst_x, dst_y, pixmap.width(), pixmap.height(), pixmap),
                 None => Self::blit_stat_chart_placeholder(img_w, img_h, dst_x, dst_y, pixmap.width(), pixmap.height(), pixmap),
             }
@@ -2456,7 +2516,9 @@ impl WriterTileRenderer {
             let dst_x = ((img_x_pt - vp_x) * scale) as i32;
             let dst_y = ((img_y_pt - vp_y) * scale) as i32;
             // v318f: 与 Calc、统计图同口径，按逻辑点排版后整体放大 scale 倍，字号才正常
-            if let Some(src) = roe_core::chart_render::render_chart_to_rgba_scaled(model, img_w, img_h, scale) {
+            // ROE-MOD(v369): Writer 普通图接入位图缓存(与 Calc 同一缓存),滚动不再重画
+            let ckey = roe_core::chart_render::chart_cache_key(2, frame.para_index as u64, &format!("{:?}", model), img_w, img_h, scale);
+            if let Some(src) = roe_core::chart_render::chart_cache_get_or_render(ckey, || roe_core::chart_render::render_chart_to_rgba_scaled(model, img_w, img_h, scale)) {
                 Self::blit_rgba_buffer(&src, img_w, img_h, dst_x, dst_y, pixmap.width(), pixmap.height(), pixmap);
             }
             return;
@@ -2483,11 +2545,39 @@ impl WriterTileRenderer {
         let img_h = (height_pt * scale) as u32;
         if img_w == 0 || img_h == 0 { return; }
 
-        let dyn_img = match image::load_from_memory(&raw) {
-            Ok(i) => i,
-            Err(_) => return,
+        // ROE-MOD(v369): Writer 图片"解码+缩放"结果缓存(线程局部,最多8条,满了清空)。
+        // 键 = 字节长度 + 前后各64字节哈希 + 目标宽高;滚动不再每帧重新解码缩放。
+        let rgba = {
+            use std::hash::{Hash, Hasher};
+            thread_local! {
+                static WRITER_IMG_CACHE: std::cell::RefCell<std::collections::HashMap<u64, image::RgbaImage>> =
+                    std::cell::RefCell::new(std::collections::HashMap::new());
+            }
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            raw.len().hash(&mut hs);
+            raw[..raw.len().min(64)].hash(&mut hs);
+            raw[raw.len().saturating_sub(64)..].hash(&mut hs);
+            img_w.hash(&mut hs);
+            img_h.hash(&mut hs);
+            let ikey = hs.finish();
+            let hit = WRITER_IMG_CACHE.with(|m| m.borrow().get(&ikey).cloned());
+            match hit {
+                Some(r) => r,
+                None => {
+                    let dyn_img = match image::load_from_memory(&raw) {
+                        Ok(i) => i,
+                        Err(_) => return,
+                    };
+                    let r = dyn_img.resize_exact(img_w, img_h, image::imageops::FilterType::Triangle).to_rgba8();
+                    WRITER_IMG_CACHE.with(|m| {
+                        let mut m = m.borrow_mut();
+                        if m.len() >= 8 { m.clear(); }
+                        m.insert(ikey, r.clone());
+                    });
+                    r
+                }
+            }
         };
-        let rgba = dyn_img.resize_exact(img_w, img_h, image::imageops::FilterType::Triangle).to_rgba8();
         let src_w = rgba.width() as usize;
         let src_h = rgba.height() as usize;
         let dst_x = ((img_x_pt - vp_x) * scale) as i32;
@@ -4109,4 +4199,45 @@ fn draw_mark(pixmap: &mut tiny_skia::PixmapMut<'_>, kind: u8, x: f32, y: f32, si
         pixmap.draw_pixmap(x.round() as i32, y.round() as i32, pm.as_ref(),
             &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
     });
+}
+
+
+/// v400: 形状图片填充的解码缓存(线程内 16 项),滚动时不重复解码。key=长度+抽样哈希。
+fn writer_cached_pixmap_v400(data: &[u8]) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+    use std::hash::{Hash, Hasher};
+    if data.is_empty() { return None; }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.len().hash(&mut h);
+    let step = (data.len() / 512).max(1);
+    let mut i = 0;
+    while i < data.len() { data[i].hash(&mut h); i += step; }
+    let key = h.finish();
+    thread_local! {
+        static WRITER_FILL_IMG_CACHE_V400: std::cell::RefCell<Vec<(u64, usize, std::rc::Rc<tiny_skia::Pixmap>)>> =
+            std::cell::RefCell::new(Vec::new());
+    }
+    WRITER_FILL_IMG_CACHE_V400.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(e) = c.iter().find(|e| e.0 == key && e.1 == data.len()) {
+            return Some(e.2.clone());
+        }
+        let rgba = image::load_from_memory(data).ok()?.to_rgba8();
+        let (iw, ih) = (rgba.width(), rgba.height());
+        let mut pm = tiny_skia::Pixmap::new(iw, ih)?;
+        {
+            let raw = rgba.as_raw();
+            let dst = pm.data_mut();
+            for i in (0..raw.len()).step_by(4) {
+                let a = raw[i + 3] as u32;
+                dst[i] = ((raw[i] as u32 * a) / 255) as u8;
+                dst[i + 1] = ((raw[i + 1] as u32 * a) / 255) as u8;
+                dst[i + 2] = ((raw[i + 2] as u32 * a) / 255) as u8;
+                dst[i + 3] = raw[i + 3];
+            }
+        }
+        let rc = std::rc::Rc::new(pm);
+        if c.len() >= 16 { c.remove(0); }
+        c.push((key, data.len(), rc.clone()));
+        Some(rc)
+    })
 }

@@ -1734,7 +1734,22 @@ pub fn pivot_config_value(workbook: &Workbook, sheet_idx: usize) -> Result<serde
     let source_idx = workbook.sheets.iter().position(|s| s.name == pivot.source_sheet);
     let fields: Vec<String> = match source_idx {
         Some(i) => {
-            let df = sheet_to_dataframe(&workbook.sheets[i])?;
+            let src = &workbook.sheets[i];
+            // v365: 源 sheet 有重名列(104083 的 Menge)时整表转 DataFrame 会失败;
+            // 有派生列(日期分组)或原路径失败时,改用按 source_ref 裁剪并补列的视图(与刷新路径一致)
+            let orig = sheet_to_dataframe(src);
+            let want_view = orig.is_err() || !pivot.derived_cols.is_empty();
+            let view = if want_view {
+                pivot.source_ref.as_deref().and_then(|rf| roe_model::pivot_source::build_source_view(&src.cells, rf, &pivot.derived_cols, pivot.cache_record_count))
+            } else { None };
+            let df = match view {
+                Some(v) => {
+                    let mut tmp = src.clone();
+                    tmp.cells = v;
+                    sheet_to_dataframe(&tmp)?
+                }
+                None => orig?,
+            };
             let names: Vec<String> = df.get_column_names().iter().map(|n| n.to_string()).collect();
             names
         }
@@ -1748,7 +1763,8 @@ pub fn pivot_config_value(workbook: &Workbook, sheet_idx: usize) -> Result<serde
     let filters: Vec<String> = pivot.filter_fields.iter().map(|f| f.name.clone()).collect();
     Ok(serde_json::json!({
         "rows": pivot.row_field_names,
-        "cols": pivot.col_field_names,
+        // v365 D1: 日期分组载入时 col_field_names 被截成最外层,完整列字段在 col_fields_full
+        "cols": if pivot.col_fields_full.is_empty() { pivot.col_field_names.clone() } else { pivot.col_fields_full.clone() },
         "values": values,
         "filters": filters,
         "source_idx": source_idx.map(|i| i as i64).unwrap_or(-1),

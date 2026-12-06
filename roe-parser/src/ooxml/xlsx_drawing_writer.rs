@@ -105,6 +105,7 @@ pub fn build_objects(
     };
     let mut id = first_shape_id;
     let mut img_k = 0usize;
+    let mut shp_k = 0usize;
 
     for img in images {
         let bytes = match base64::engine::general_purpose::STANDARD.decode(img.data_base64.as_bytes()) {
@@ -141,6 +142,62 @@ pub fn build_objects(
                 r#"<a:solidFill><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:solidFill>"#,
                 c.r, c.g, c.b
             ),
+            // v398b: 渐变写 gradFill(线性 lin,径向/矩形 path);至少 2 个色标
+            Some(FillStyle::Gradient { stops, kind, rotate_with_shape }) if stops.len() >= 2 => {
+                let mut gs = String::new();
+                for s in stops.iter() {
+                    gs.push_str(&format!(
+                        r#"<a:gs pos="{}"><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:gs>"#,
+                        (s.pos.clamp(0.0, 1.0) as f64 * 100000.0).round() as i64,
+                        s.color.r, s.color.g, s.color.b
+                    ));
+                }
+                let dir = match kind {
+                    roe_model::common::GradientKind::Linear { angle } => format!(
+                        r#"<a:lin ang="{}" scaled="0"/>"#,
+                        ((*angle as f64).rem_euclid(360.0) * 60000.0).round() as i64
+                    ),
+                    roe_model::common::GradientKind::Radial { .. } => {
+                        r#"<a:path path="circle"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#.to_string()
+                    }
+                    roe_model::common::GradientKind::Rect { .. } => {
+                        r#"<a:path path="rect"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path>"#.to_string()
+                    }
+                };
+                format!(
+                    r#"<a:gradFill rotWithShape="{}"><a:gsLst>{}</a:gsLst>{}</a:gradFill>"#,
+                    if *rotate_with_shape { 1 } else { 0 }, gs, dir
+                )
+            }
+            // v400: 形状单图/平铺图片填充,登记 media + rels(rIdF{n})
+            Some(FillStyle::Picture(img)) if !img.data.is_empty() => {
+                let rid = register_shape_image(&mut out, media_no, &mut shp_k, &img.mime, &img.data);
+                format!(
+                    r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="{rid}"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#
+                )
+            }
+            Some(FillStyle::PictureTiled { image, tile_offset_x, tile_offset_y, tile_scale_x, tile_scale_y, tile_align, .. }) if !image.data.is_empty() => {
+                let rid = register_shape_image(&mut out, media_no, &mut shp_k, &image.mime, &image.data);
+                let algn = match tile_align.as_str() {
+                    "tl" | "t" | "tr" | "l" | "ctr" | "r" | "bl" | "b" | "br" => tile_align.as_str(),
+                    _ => "tl",
+                };
+                let tx = (*tile_offset_x as f64 * 12700.0).round() as i64;
+                let ty = (*tile_offset_y as f64 * 12700.0).round() as i64;
+                let sx = (*tile_scale_x as f64 * 100000.0).round() as i64;
+                let sy = (*tile_scale_y as f64 * 100000.0).round() as i64;
+                format!(
+                    r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="{rid}"/><a:srcRect/><a:tile tx="{tx}" ty="{ty}" sx="{sx}" sy="{sy}" flip="none" algn="{algn}"/></a:blipFill>"#
+                )
+            }
+            // v400: 图案填充写 pattFill(preset 仅保留字母数字)
+            Some(FillStyle::Pattern { preset, fg, bg }) => {
+                let prst: String = preset.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect();
+                format!(
+                    r#"<a:pattFill prst="{}"><a:fgClr><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:fgClr><a:bgClr><a:srgbClr val="{:02X}{:02X}{:02X}"/></a:bgClr></a:pattFill>"#,
+                    prst, fg.r, fg.g, fg.b, bg.r, bg.g, bg.b
+                )
+            }
             _ => "<a:noFill/>".to_string(),
         };
         let tx = text_body(&sh.text_content);
@@ -151,6 +208,42 @@ pub fn build_objects(
         id += 1;
     }
     out
+}
+
+/// v400: 登记形状图片填充的 media 与 drawing rel,返回 rid(rIdF{n})
+fn register_shape_image(out: &mut SheetObjects, media_no: &mut usize, shp_k: &mut usize, mime: &str, data: &[u8]) -> String {
+    *shp_k += 1;
+    *media_no += 1;
+    let ext = mime_ext(mime);
+    let rid = format!("rIdF{}", *shp_k);
+    out.rels.push_str(&format!(
+        r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image{}.{ext}"/>"#,
+        *media_no
+    ));
+    out.media.push((format!("xl/media/image{}.{ext}", *media_no), data.to_vec()));
+    rid
+}
+
+/// v400: 在 [Content_Types].xml 里补形状图片填充用到的扩展名(已有则不重复)
+pub fn append_shape_media_defaults<'a, I>(ct: String, shapes: I) -> String
+where
+    I: IntoIterator<Item = &'a FloatingShape>,
+{
+    let mut ct = ct;
+    for sh in shapes {
+        let mime = match &sh.fill {
+            Some(FillStyle::Picture(i)) => &i.mime,
+            Some(FillStyle::PictureTiled { image, .. }) => &image.mime,
+            _ => continue,
+        };
+        let e = mime_ext(mime);
+        if ct.contains(&format!("Extension=\"{e}\"")) {
+            continue;
+        }
+        let add = format!(r#"<Default Extension="{e}" ContentType="{}"/>"#, ext_content_type(e));
+        ct = ct.replacen("</Types>", &format!("{add}</Types>"), 1);
+    }
+    ct
 }
 
 /// 几何 → (prst 名, avLst XML)。PresetPath 保留原预设名和调整值。
@@ -316,6 +409,56 @@ mod tests {
         assert!(o.frames.contains(r#"val="FF0010""#));
         assert!(o.frames.contains("A&amp;B"));
         assert!(o.frames.contains(r#"sz="1200""#));
+    }
+
+    #[test]
+    fn v400_picture_fill_writes_blipfill_and_media() {
+        let img = roe_model::common::ImageData {
+            data: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+            mime: "image/png".to_string(),
+            crop_l: 0.0, crop_t: 0.0, crop_r: 0.0, crop_b: 0.0,
+        };
+        let sh = FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: roe_model::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
+            id: 0, x_pt: 1.0, y_pt: 2.0, width_pt: 30.0, height_pt: 40.0, rot: 0.0, flip_v: false,
+            geometry: ShapeGeometry::Ellipse,
+            fill: Some(FillStyle::Picture(img)),
+            text_content: vec![],
+        };
+        let mut n = 0usize;
+        let o = build_objects(&[], &[sh.clone()], 5, &mut n);
+        assert!(o.frames.contains(r#"r:embed="rIdF1""#), "frames={}", o.frames);
+        assert!(o.frames.contains("<a:stretch>"));
+        assert!(o.rels.contains("rIdF1") && o.rels.contains("../media/image1.png"));
+        assert_eq!(o.media.len(), 1);
+        assert_eq!(o.media[0].0, "xl/media/image1.png");
+        let ct = append_shape_media_defaults("<Types></Types>".to_string(), [&sh]);
+        assert!(ct.contains(r#"Extension="png""#));
+    }
+
+    #[test]
+    fn v400_pattern_fill_writes_pattfill() {
+        let sh = FloatingShape { text_anchor_ctr: false, text_upright: false, text_inset: roe_model::calc::DEFAULT_TEXT_INSET, text_vert: 0, hidden: false, stroke: None,
+            id: 0,
+            x_pt: 1.0,
+            y_pt: 2.0,
+            width_pt: 30.0,
+            height_pt: 40.0,
+            rot: 0.0,
+            flip_v: false,
+            geometry: ShapeGeometry::Ellipse,
+            fill: Some(FillStyle::Pattern {
+                preset: "dkDn-Diag!".to_string(),
+                fg: Color { r: 255, g: 0, b: 16, a: 255 },
+                bg: Color { r: 1, g: 2, b: 3, a: 255 },
+            }),
+            text_content: vec![],
+        };
+        let mut n = 0usize;
+        let o = build_objects(&[], &[sh], 5, &mut n);
+        assert!(o.frames.contains(r#"<a:pattFill prst="dkDnDiag">"#), "frames={}", o.frames);
+        assert!(o.frames.contains(r#"<a:fgClr><a:srgbClr val="FF0010"/></a:fgClr>"#));
+        assert!(o.frames.contains(r#"<a:bgClr><a:srgbClr val="010203"/></a:bgClr>"#));
+        assert!(!o.frames.contains("<a:noFill/>"));
     }
 
     #[test]

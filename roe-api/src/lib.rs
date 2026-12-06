@@ -41,14 +41,16 @@ mod chart_query;
 mod impress_geometry;
 mod impress_connect;
 pub use impress_connect::{roe_impress_snap_query, roe_impress_set_connection, roe_impress_reroute_connectors};
-pub use impress_geometry::{roe_impress_set_shape_style, roe_impress_set_slide_background_json, roe_impress_set_shape_fill_json, roe_impress_set_slide_background, roe_impress_set_slide_background_image, roe_impress_set_text_style, roe_impress_set_text_style_range, roe_impress_text_style_query, roe_impress_set_para_style};
+pub use impress_geometry::{roe_impress_set_shape_style, roe_impress_set_slide_background_json, roe_impress_set_shape_fill_json, roe_impress_set_shape_fill_image, roe_impress_set_slide_background, roe_impress_set_slide_background_image, roe_impress_set_text_style, roe_impress_set_text_style_range, roe_impress_text_style_query, roe_impress_set_para_style};
 mod impress_text_edit;
 mod impress_slide_ops;
 mod impress_master;
-pub use impress_master::{roe_impress_master_set_background_json, roe_impress_master_list, roe_impress_master_render_size, roe_impress_render_master, roe_impress_master_hit_test, roe_impress_master_query_shape_rect, roe_impress_master_set_shape_rect, roe_impress_master_shape_ids, roe_impress_master_set_background, roe_impress_master_set_background_image, roe_impress_master_insert_image, roe_impress_master_layout_usage, roe_impress_master_rename_layout, roe_impress_master_set_shape_rotation, roe_impress_master_insert_placeholder, roe_impress_master_layout_placeholders, roe_impress_master_delete_layout, roe_impress_master_duplicate_layout, roe_impress_master_delete_shape};
+mod impress_master_style;
+pub use impress_master_style::roe_impress_master_style_set;
+pub use impress_master::{roe_impress_master_set_background_json, roe_impress_master_list, roe_impress_master_render_size, roe_impress_render_master, roe_impress_master_hit_test, roe_impress_master_query_shape_rect, roe_impress_master_set_shape_rect, roe_impress_master_shape_ids, roe_impress_master_set_background, roe_impress_master_set_background_image, roe_impress_master_insert_image, roe_impress_master_layout_usage, roe_impress_master_rename_layout, roe_impress_master_set_shape_rotation, roe_impress_master_insert_placeholder, roe_impress_master_layout_placeholders, roe_impress_master_delete_layout, roe_impress_master_duplicate_layout, roe_impress_master_delete_shape, roe_impress_master_shape_ph_kind, roe_impress_master_style_get};
 mod impress_chart_ops;
 pub use impress_chart_ops::*;
-pub use impress_slide_ops::{roe_impress_insert_slide, roe_impress_delete_slide, roe_impress_duplicate_slide, roe_impress_insert_slide_with_layout, roe_impress_set_slide_layout, roe_impress_list_layouts, roe_impress_slide_layout};
+pub use impress_slide_ops::{roe_impress_insert_slide, roe_impress_delete_slide, roe_impress_duplicate_slide, roe_impress_insert_slide_with_layout, roe_impress_set_slide_layout, roe_impress_list_layouts, roe_impress_slide_layout, roe_impress_set_slide_hidden, roe_impress_slide_hidden, roe_impress_hidden_slides, roe_impress_refresh_hints};
 pub use impress_text_edit::{roe_impress_insert_textbox, roe_impress_text_insert, roe_impress_text_delete, roe_impress_text_split, roe_impress_text_caret, roe_impress_text_hit, roe_impress_text_is_empty, roe_impress_text_move, roe_impress_text_copy, roe_impress_text_paste, roe_impress_text_extent};
 mod tile;
 mod comments;
@@ -126,8 +128,12 @@ pub use comments::{roe_writer_get_chart_config, roe_writer_set_chart_style};
 pub use comments::{roe_writer_get_stat_chart_json, roe_writer_set_stat_chart_data};
 pub use comments::{roe_writer_hit_object, roe_writer_resize_object, roe_writer_delete_object};
 pub use comments::roe_writer_insert_shape;
+pub use comments::{roe_writer_copy_shape, roe_writer_paste_shape, roe_writer_copy_element, roe_writer_paste_element};
+pub use chart_query::{roe_calc_copy_shape, roe_calc_paste_shape, roe_calc_copy_object, roe_calc_paste_object};
+pub use chart_query::{roe_calc_set_object_fill_json, roe_calc_set_object_fill_image};
 
 pub use comments::{roe_writer_set_shape_style, roe_writer_object_kind};
+pub use comments::{roe_writer_set_shape_fill_json, roe_writer_set_shape_fill_image};
 
 pub use comments::{roe_writer_set_object_rotation, roe_writer_object_rotation};
 

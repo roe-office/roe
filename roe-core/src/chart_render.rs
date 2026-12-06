@@ -651,13 +651,80 @@ fn chart_model_pie_to_svg(
 /// charts-rs 生成的 SVG 硬编码 font-family="Roboto"，多数环境没有，
 /// 故把 serif 通用族指向 Noto Sans CJK SC 作为回退。
 pub fn svg_to_pixmap(svg: &str, width: u32, height: u32) -> Option<resvg::tiny_skia::Pixmap> {
-    let mut opt = resvg::usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
-    opt.fontdb_mut().set_serif_family("Noto Sans CJK SC");
-    let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
+    let opt = make_chart_opt();
+    let tree = resvg::usvg::Tree::from_str(&chart_svg_prepare(svg), &opt).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
     resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
     Some(pixmap)
+}
+
+static CHART_FONT_DB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+
+/// 图表 SVG 光栅化用的 usvg 选项。系统字体库进程内只扫描一次、全局共享
+/// (此前每画一张图都重新 load_system_fonts,约 125ms/图)。
+fn make_chart_opt() -> resvg::usvg::Options<'static> {
+    let db = CHART_FONT_DB.get_or_init(|| {
+        let mut d = resvg::usvg::fontdb::Database::new();
+        d.load_system_fonts();
+        d.set_serif_family("Noto Sans CJK SC");
+        std::sync::Arc::new(d)
+    });
+    let mut opt = resvg::usvg::Options::default();
+    opt.fontdb = db.clone();
+    opt
+}
+
+// ROE-MOD(v367): 纯 ASCII 的 <text> 改用小西文字体,含中文的保持 serif(=Noto Sans CJK SC)。
+// 原因:serif 指向大 CJK 字体时,每个文字解析都慢;含中文文字外观不变。ROE_CHART_NO_LATIN=1 关闭,用于对照。
+static CHART_LATIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn chart_latin_family() -> Option<&'static str> {
+    CHART_LATIN.get_or_init(|| {
+        let opt = make_chart_opt();
+        for f in ["DejaVu Sans", "Liberation Sans", "Segoe UI", "Arial", "Helvetica"] {
+            if opt.fontdb.faces().any(|fi| fi.families.iter().any(|(n, _)| n == f)) {
+                return Some(f.to_string());
+            }
+        }
+        None
+    }).as_deref()
+}
+
+/// ROE-MOD(v369): 西文字体能覆盖的字符(ASCII、拉丁扩展、常用标点、欧元符号)。
+/// 含这个范围之外字符(如中文)的文字不换字体,保持旧行为。
+fn chart_latin_ok(c: char) -> bool {
+    let u = c as u32;
+    c.is_ascii() || (u >= 0xA0 && u <= 0x24F) || (u >= 0x2010 && u <= 0x2027)
+        || (u >= 0x2030 && u <= 0x205E) || u == 0x20AC
+}
+
+// ROE-MOD(v369): 【禁止依赖 Roboto 字体】
+// charts-rs(vendor,自带 Roboto.ttf 做排版)和 chart_pivot_buttons.rs 手写的 SVG 都写 font-family="Roboto",
+// 系统里通常没有(Win/Mac 也没有),usvg 解析时逐字符找回退字体:普通图解析 SVG 约 700ms,
+// 换成系统西文字体(DejaVu Sans 等)后约 130ms(探针 probe_v367_pivot2,折叠后第一次渲染 804ms -> 237ms)。
+// 本函数把 font-family="serif" 和 font-family="Roboto" 两种写法都换成 chart_latin_family();
+// 含西文字体覆盖不到的字符(如中文)的 <text> 保持原样。以后新增手写 SVG 一律不要写 Roboto。
+// 警告:这是字符串精确匹配。升级 charts-rs 后若上游改了写法(单引号、style 属性、字体列表),
+// 替换会静默失效、速度退回约 800ms。升级后必须用 probe_v367_pivot2 复测折叠后第一次渲染耗时
+// (应约 240ms,不是 800ms)。ROE_CHART_NO_LATIN=1 可关闭本替换用于对照。
+fn chart_svg_prepare(svg: &str) -> std::borrow::Cow<'_, str> {
+    static NO_LATIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_LATIN.get_or_init(|| std::env::var("ROE_CHART_NO_LATIN").is_ok()) { return std::borrow::Cow::Borrowed(svg); }
+    let Some(fam) = chart_latin_family() else { return std::borrow::Cow::Borrowed(svg); };
+    const KEYS: [&str; 2] = ["font-family=\"serif\"", "font-family=\"Roboto\""]; // ROE-MOD(v369): 普通图/按钮文字写的是 Roboto
+    if !KEYS.iter().any(|k| svg.contains(k)) { return std::borrow::Cow::Borrowed(svg); }
+    let rep = format!("font-family=\"{}\"", fam);
+    let mut out = String::with_capacity(svg.len() + 64);
+    let mut rest = svg;
+    while let Some(i) = rest.find("<text") {
+        let Some(j) = rest[i..].find("</text>") else { break; };
+        let seg = &rest[i..i + j + 7];
+        out.push_str(&rest[..i]);
+        if seg.chars().all(chart_latin_ok) { let mut t = seg.to_string(); for k in KEYS { t = t.replace(k, &rep); } out.push_str(&t); } else { out.push_str(seg); }
+        rest = &rest[i + j + 7..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// 图表外边框：charts-rs 没有"整图外框"概念，手动描边。border_width<=0 不画。
@@ -693,10 +760,8 @@ pub fn draw_chart_border(
 
 /// SVG → 指定像素尺寸的 pixmap:按 SVG 自身尺寸缩放铺满(矢量放大,字号/线宽随之放大)。
 pub fn svg_to_pixmap_fit(svg: &str, width: u32, height: u32) -> Option<resvg::tiny_skia::Pixmap> {
-    let mut opt = resvg::usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
-    opt.fontdb_mut().set_serif_family("Noto Sans CJK SC");
-    let tree = resvg::usvg::Tree::from_str(svg, &opt).ok()?;
+    let opt = make_chart_opt();
+    let tree = resvg::usvg::Tree::from_str(&chart_svg_prepare(svg), &opt).ok()?;
     let sz = tree.size();
     if sz.width() <= 0.0 || sz.height() <= 0.0 { return None; }
     let sx = width as f32 / sz.width();
@@ -746,4 +811,42 @@ mod fit_tests {
         let q = svg_to_pixmap(svg, 200, 100).expect("pixmap");
         assert_eq!(q.data()[i + 3], 0);
     }
+}
+
+
+// ===== 图表位图缓存(线程局部)=====
+// 键 = 图表种类+id+模型内容(Debug文本)+透视按钮内容+物理宽高+scale;不含滚动位置。
+// ROE_NO_CHART_CACHE=1 关闭,用于新旧对比。
+thread_local! {
+    static CHART_BITMAP_CACHE: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Vec<u8>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn chart_cache_key(kind: u8, id: u64, content: &str, w: u32, h: u32, scale: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hs = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut hs);
+    id.hash(&mut hs);
+    content.hash(&mut hs);
+    w.hash(&mut hs);
+    h.hash(&mut hs);
+    scale.to_bits().hash(&mut hs);
+    hs.finish()
+}
+
+pub fn chart_cache_get_or_render<F: FnOnce() -> Option<Vec<u8>>>(key: u64, f: F) -> Option<std::rc::Rc<Vec<u8>>> {
+    static NO_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_CACHE.get_or_init(|| std::env::var("ROE_NO_CHART_CACHE").is_ok()) {
+        return f().map(std::rc::Rc::new);
+    }
+    if let Some(hit) = CHART_BITMAP_CACHE.with(|m| m.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+    let v = std::rc::Rc::new(f()?);
+    CHART_BITMAP_CACHE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 16 { m.clear(); }
+        m.insert(key, v.clone());
+    });
+    Some(v)
 }

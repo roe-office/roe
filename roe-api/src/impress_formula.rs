@@ -259,6 +259,7 @@ pub extern "C" fn roe_impress_formula_insert(
                 ins_t: None,
                 ins_b: None,
                 vert: TextVert::Horizontal,
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -319,7 +320,7 @@ mod tests {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide {
+            slides: vec![Slide { hidden: false,
                 layout_idx: None,
                 shapes: vec![],
                 master_idx: None,

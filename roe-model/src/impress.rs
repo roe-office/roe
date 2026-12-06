@@ -73,6 +73,9 @@ pub struct Slide {
     /// 只有 layout 层缺失这条渲染路径）。
     #[serde(default)]
     pub layout_shapes:  Vec<Shape>,
+    /// v394: 幻灯片隐藏（OOXML `<p:sld show="0">`），放映时跳过。
+    #[serde(default)]
+    pub hidden:         bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +133,10 @@ pub struct TextBodyProps {
     /// 不影响shape边框/填充渲染路径。
     #[serde(default)]
     pub vert:    TextVert,
+    /// v405: <a:txBody><a:lstStyle> 的原始 XML(含外层标签),仅在非空且不含 r:embed/xmlns 时保存,
+    /// 写回时原样输出,保证版式/母版/幻灯片占位符的 lstStyle 往返不丢。None 写空 <a:lstStyle/>。
+    #[serde(default)]
+    pub lst_style_xml: Option<String>,
 }
 
 /// PROOT-1xx (v99): OOXML <a:bodyPr vert="..."/> 取值。默认Horizontal
@@ -155,6 +162,7 @@ impl Default for TextBodyProps {
             ins_t:   None,
             ins_b:   None,
             vert:    TextVert::Horizontal,
+            lst_style_xml: None,
         }
     }
 }
@@ -268,6 +276,9 @@ pub struct PlaceholderInfo {
     /// 设计方案文档九、节。
     #[serde(default)]
     pub hint_style: Option<PlaceholderHintStyle>,
+    /// v404: 空占位符提示文字(取自版式占位符文字,apply_layout 填入);None=用固定文案
+    #[serde(default)]
+    pub hint_text: Option<String>,
 }
 
 /// 占位符从 layout/master 继承到的真实文字格式，用于空占位符提示文字渲染。

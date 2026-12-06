@@ -637,7 +637,7 @@ mod tests_impress {
         let pres = Presentation {
             styles: roe_model::style::StyleRegistry::default(),
             slide_size: (960.0, 540.0),
-            slides: vec![Slide { layout_idx: None,
+            slides: vec![Slide { hidden: false, layout_idx: None,
                 shapes,
                 master_idx: None,
                 animation_tree: Default::default(),

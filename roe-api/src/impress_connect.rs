@@ -338,6 +338,7 @@ mod tests_connect {
                 anchor: TextAnchor::Top,
                 ins_l: None, ins_r: None, ins_t: None, ins_b: None,
                 vert: TextVert::default(),
+                lst_style_xml: None,
             },
             placeholder: None,
             st_cxn: None,
@@ -346,7 +347,7 @@ mod tests_connect {
     }
 
     fn slide(shapes: Vec<Shape>) -> Slide {
-        Slide {
+        Slide { hidden: false,
             layout_idx: None,
             shapes,
             master_idx: None,

@@ -346,6 +346,11 @@ pub fn build_spec(sheets: &[Sheet], sheet_idx: usize, ordinal: u32) -> Option<Pi
     let meta = sheet.pivot.as_ref()?;
     let src = sheets.iter().find(|s| s.name == meta.source_sheet)?;
     let (rr1, rc1, rr2, rc2) = meta.cells_rect?;
+    // location 只含主体(行列表头+数据),不含页字段区:起点 = base_row + 页字段数(与载入侧 lr1 - nf 互逆)
+    let rr1 = {
+        let top = meta.base_row + meta.filter_fields.len() as u32;
+        if !meta.filter_fields.is_empty() && top <= rr2 { top } else { rr1 }
+    };
 
     let source_ref = match &meta.source_ref {
         Some(r) if !r.is_empty() => r.clone(),

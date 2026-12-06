@@ -48,6 +48,7 @@ impl XlsxWriter {
             .filter(|s| !s.floating_charts.is_empty() || !s.floating_stat_charts.is_empty() || !s.floating_images.is_empty() || !s.floating_shapes.is_empty()).count();
         let content_types = append_chart_content_types(content_types, total_drawings, total_charts, total_stat);
         let content_types = crate::ooxml::xlsx_drawing_writer::append_media_defaults(content_types, workbook.sheets.iter().flat_map(|s| s.floating_images.iter()));
+        let content_types = crate::ooxml::xlsx_drawing_writer::append_shape_media_defaults(content_types, workbook.sheets.iter().flat_map(|s| s.floating_shapes.iter()));
         use crate::ooxml::xlsx_pivot_writer as pvw;
         let mut pivot_specs: Vec<Option<pvw::PivotWriteSpec>> = Vec::new();
         let mut pivot_ord = 0u32;
